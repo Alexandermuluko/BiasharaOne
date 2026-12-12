@@ -1,0 +1,34 @@
+{
+  "tasks": [
+    {
+      "id": "T001",
+      "phase": "A",
+      "title": "Add forward-only security context migration",
+      "acceptance": "Tenant, user and branch contexts are required; membership is verified by a trusted database function; all tenant and branch-owned tables receive appropriate RLS."
+    },
+    {
+      "id": "T002",
+      "phase": "A",
+      "title": "Harden PostgreSQL transaction helper",
+      "acceptance": "Transaction callbacks cannot control COMMIT or ROLLBACK; context is set transaction-locally and verified; rollback and pool release are safe."
+    },
+    {
+      "id": "T003",
+      "phase": "A",
+      "title": "Split integration setup and restricted assertions",
+      "acceptance": "POSTGRES_TEST_ADMIN_URL creates/drops an isolated schema and runs migrations/grants; POSTGRES_TEST_URL uses only the restricted app role."
+    },
+    {
+      "id": "T004",
+      "phase": "A",
+      "title": "Run PostgreSQL 18 foundation verification",
+      "acceptance": "Version/database, migration repeatability/checksum/locking/rollback, restricted tenant and branch isolation, and pooled reuse pass."
+    },
+    {
+      "id": "T005",
+      "phase": "B",
+      "title": "Add canonical remaining domain entities",
+      "acceptance": "Categories, roles/permissions, expenses/cash, customer credit, supplier payables, audit, outbox/inbox and subscriptions/licensing exist with FKs and RLS."
+    }
+  ]
+}

@@ -5,7 +5,7 @@
 - Independent source and product identity
 - Local-first core operations
 - Separate control and business data
-- Separate database per Cloud business
+- Shared tenant-aware Cloud PostgreSQL schema protected by RLS and server authorization
 - Fail-closed tenant resolution
 - Idempotent financial and stock events
 - Explicit synchronisation authority
@@ -20,12 +20,13 @@
 The desktop shell starts a protected local business API and the selected local database runtime. A browser renderer communicates only through an explicit capability/HTTP boundary.
 
 Core features operate from the local data store. Internet dependency is limited to optional activation, sync, updates, external payments and external fiscal/messaging services.
+An installation may contain multiple locally registered businesses. The API derives the active `businessId` from the authenticated session and scopes every business-data query to it; clients cannot choose a business or database identifier.
 
 ### 2.2 BiasharaOne Cloud
 
-A load-balanced edge routes browser traffic to the business API. A trusted tenant resolver loads the business database mapping from the control plane. The API establishes tenant context before session, authentication or database access.
+A load-balanced edge routes browser traffic to the business API. A trusted tenant resolver validates the authenticated business identity; the API establishes transaction-scoped PostgreSQL tenant context before business-data access. Supabase-managed PostgreSQL initially hosts the shared tenant-aware schema. The control plane does not select a per-business database.
 
-The Cloud deployment uses one database per independent business. Separate databases may share a cluster initially and move to stronger isolation later.
+RLS and composite business-scoped constraints isolate tenant rows. API role and branch authorization remain mandatory in addition to RLS.
 
 ### 2.3 Control plane
 
@@ -72,9 +73,9 @@ The middleware order is:
 
 1. Request identity, proxy policy and limits
 2. Tenant resolution
-3. Tenant status and database mapping
-4. Tenant AsyncLocalStorage scope
-5. Tenant session and authentication
+3. Tenant status and membership context
+4. Tenant AsyncLocalStorage and transaction-scoped RLS context
+5. Session and authentication
 6. Membership, branch and permission checks
 7. Domain operation
 8. Audit and sync decision
@@ -112,7 +113,7 @@ Business database:
 
 ## 6. Financial and stock operations
 
-Sales, receiving, adjustment, transfer and refund operations shall use stable business IDs and idempotency keys. Where the database supports transactions, use them. If standalone Local MongoDB cannot provide the required transaction semantics, implement a reviewed durable journal and reconciliation state, and do not claim atomicity.
+Sales, receiving, adjustment, transfer and refund operations shall use stable business IDs and idempotency keys. The target PostgreSQL implementations shall use transactions. The current MongoDB repositories remain the migration source until parity is proven; do not claim PostgreSQL cutover or alter existing data before migration and rollback gates pass.
 
 Reversal and return events shall be separate from the original committed event. Generic sync shall not replay a payment or stock command.
 
@@ -128,13 +129,15 @@ BiasharaOne should use independent business identity providers and separate plat
 
 ## 9. Technology recommendation
 
-No implementation choice is final until technical evaluation. A practical baseline is:
+The approved database direction is PostgreSQL for both editions; remaining framework and operations details are subject to evaluation. The baseline is:
 
 - Electron for Local desktop
 - Node.js/TypeScript for the shared business API
 - React or another independently selected web framework for browser UI
-- MongoDB only if tested for transaction and operational needs
-- PostgreSQL for control-plane relational billing/entitlements if that better fits operations
+- PostgreSQL for Local and Cloud business data
+- Supabase-managed PostgreSQL for Cloud, initially using a shared tenant-aware schema and RLS
+- Locally managed PostgreSQL for offline Local deployments
+- A separately secured control-plane data store for platform billing/entitlements
 - npm workspaces or a reviewed monorepo system
 - Signed releases and software-bill-of-materials generation
 - Automated unit, integration, security and acceptance testing
@@ -157,8 +160,8 @@ The existing stack may inform maintainability analysis but is not automatically 
 
 - KRA/eTIMS integration contract
 - M-Pesa payment contract
-- Local MongoDB transaction mode
-- Cloud database isolation tier
+- Local PostgreSQL packaging and transaction mode
+- Cloud PostgreSQL RLS and least-privilege API role configuration
 - Sync transport ownership
 - Third-party licences
 - Platform billing provider

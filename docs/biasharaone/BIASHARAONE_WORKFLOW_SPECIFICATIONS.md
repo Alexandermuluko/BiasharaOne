@@ -15,14 +15,24 @@
 
 **Failure behavior:** no sale total or stock state shall be applied partially. A retry with the same submission key shall return the original committed result.
 
+## Held bill
+
+1. Cashier saves the current cart as a held bill, optionally adding a label or customer.
+2. The hold is branch-scoped and idempotent; creating it does not reserve stock or change register cash.
+3. An authorized cashier lists active holds and recalls one into the POS cart. If its product is no longer active, the UI directs the cashier to restore the product or cancel the bill.
+4. The cashier may adjust the recalled cart and complete a cash checkout, or cancel the hold. A cashier may cancel only their own holds; owners and branch managers may cancel any hold in their branch.
+5. Checkout marks the hold complete in the same transaction as the sale, payment, stock movements and register total. If checkout fails, the hold remains available; cancellation never changes stock or cash.
+
 ## Sale return
 
-1. An authorized role finds the original sale.
-2. Eligible lines and quantities are selected.
-3. Reason and approval are captured.
-4. Refund/reversal is validated against prior returns and payment availability.
-5. One reversal document and stock effect are committed.
-6. The original sale remains visible as a linked history.
+1. Owner or branch manager finds the original cash sale.
+2. Remaining line quantities and a reason are selected.
+3. An open branch register with enough cash for the payout is required.
+4. Refund amount is allocated cumulatively against original line totals; quantities cannot exceed the remaining sold quantities.
+5. Refund document, stock-restoring movements, sale status and register cash-refund total commit atomically.
+6. A retry with the same idempotency key returns the original refund. The original sale remains visible with refund history.
+
+The current Local UI restores all returned units to branch stock and issues refunds in cash only. Cashier-initiated approval flows and non-cash tender reversals are not included.
 
 ## Stock receiving
 
@@ -35,11 +45,11 @@
 
 ## Stock transfer
 
-1. Sender creates a transfer with stable identifiers.
-2. Source stock is reserved or deducted according to policy.
-3. Destination accepts or rejects received quantities.
-4. Differences are recorded with audit and approval.
-5. Transfer history remains reversible only through a documented return workflow.
+1. An owner or branch manager dispatches unique product lines from an assigned source branch to another branch assigned to that user.
+2. Dispatch deducts source stock and records the transfer and outbound stock movements atomically. The transfer is idempotent.
+3. The destination branch records one or more partial receipts, specifying accepted and rejected quantities against the remaining shipped quantities.
+4. Accepted quantities increase destination stock; rejected goods return to the source stock. A rejection requires a reason. Receipt records, movements, and cumulative transfer state commit atomically.
+5. The transfer stays in transit until all units are accepted or rejected. Every dispatch and receipt remains visible in both branches' transfer history.
 
 ## Customer credit sale
 
@@ -63,8 +73,10 @@
 1. Manager creates or approves purchase order.
 2. Goods are received and costed.
 3. Supplier return is linked to original receiving.
-4. Stock and supplier balance update once.
+4. Stock reverses once; supplier balance is updated when payable accounting is enabled.
 5. Both documents remain auditable.
+
+The current Local supplier-return slice records the return value at original cost and reverses stock atomically, but does not yet create a supplier credit or payable-balance entry.
 
 ## Local backup and restore
 

@@ -58,7 +58,7 @@ Never log passwords, provider secrets, complete card data or unnecessary identit
 
 Use Electron context isolation and a narrow capability bridge. Do not expose unrestricted Node, file-system or IPC APIs to a renderer.
 
-Validate sender window/origin and IPC channel schemas. Bind loopback API ports and keep MongoDB access restricted to the authorized local process/network.
+Validate sender window/origin and IPC channel schemas. Bind loopback API ports and restrict local database access to the authorized API process/network. MongoDB remains the current implementation until the PostgreSQL migration gates pass.
 
 ## 10. Payment security
 

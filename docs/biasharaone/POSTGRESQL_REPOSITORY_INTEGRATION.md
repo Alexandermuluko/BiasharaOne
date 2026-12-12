@@ -1,0 +1,94 @@
+# BiasharaOne PostgreSQL Repository Integration — Purchasing, Inventory, and Cash POS
+
+## Runtime and scope
+
+MongoDB remains the only database selected by `apps/api/src/server.ts`. PostgreSQL is not selected by a client or by production configuration, and this work does not enable a PostgreSQL runtime switch. PostgreSQL identity rows are not synchronized from MongoDB authentication. The opt-in repositories and `createApp` now cover transfer lifecycle, supplier settlement and returns, supplier purchase/account history, and controlled PO over-receipt in addition to the prior workflows. Desktop IPC and UI controls call these PostgreSQL API contracts; with normal MongoDB startup, unsupported endpoints return the repository's explicit unavailable response. There is deliberately no silent MongoDB fallback or dual write.
+
+The API uses database-neutral `ProductRepository`, `InventoryRepository`, `SalesRepository`, and `PartyRepository` contracts. Opt-in PostgreSQL implementations are wired through the same `createApp` route/service boundaries; normal startup remains MongoDB-only. No dual-write or fallback behavior is enabled.
+
+## MongoDB-to-PostgreSQL workflow map
+
+| Workflow | MongoDB implementation and route | PostgreSQL model | PostgreSQL implementation status |
+|---|---|---|---|
+| Product catalogue create/list/retrieve/update | `MongoProductRepository`; `/api/v1/products` | `products` | Implemented in `PostgresProductRepository`; restricted-role integration tests exercise repository methods and Express routes. Product quantity precision (0–3 places) and an immutable base-unit label are supported by forward migrations. The production server still injects MongoDB. |
+| Suppliers and parties | `MongoPartyRepository`; `/api/v1/parties*` | `parties`, `supplier_payables`, `audit_logs` | PostgreSQL supports paginated/searchable supplier listing, purchase history, supplier statements, payable settlement history and supplier-product links. API queries are business/branch scoped under trusted identity and RLS. |
+| Product images | `MongoProductRepository`; `/api/v1/products/{id}/image` | `product_images` | Implemented by the PostgreSQL catalogue repository; covered by restricted-role create/read/delete assertions. |
+| Inventory balances, movements, adjustments | `MongoInventoryRepository`; `/api/v1/inventory*` | `inventory_balances`, `stock_movements` | Implemented in the opt-in `PostgresInventoryRepository`; balance reads, history, atomic adjustments, insufficient-stock checks, product precision, movement idempotency, and append-only restricted-role privileges are integration-tested. Express routes use the injected repository; normal startup still injects MongoDB. |
+| Purchase orders and approvals | `MongoInventoryRepository`; `/api/v1/purchase-orders*` | `purchase_orders`, `purchase_order_lines`, over-receipt approvals | PostgreSQL supports create/edit/approve/cancel, expected delivery, discounts/tax snapshots, and per-product over-receipt approval with a required reason and approving actor. A database trigger and repository check prevent receiving beyond the approved allowance. |
+| Supplier receiving | `MongoInventoryRepository`; `/api/v1/inventory/receivings` | `receivings`, `receiving_lines`, `purchase_orders`, inventory/movement/payables | Standalone and PO-linked receiving support partial/multiple deliveries, rejected quantity, conversion snapshots, idempotency, weighted-average valuation, and transactionally coupled PO status, stock, payable and audit updates. Unapproved excess receiving is rejected. |
+| Supplier returns | `MongoInventoryRepository`; `/api/v1/supplier-returns` | `supplier_returns`, `supplier_return_lines`, `supplier_return_settlements`, receiving lines, inventory/movement/payables | PostgreSQL supports original-receiving linkage, return approval, stock movements, supplier-credit/refund settlement, partial posting, settlement history and append-only compensating reversals. Stock return does not silently settle the supplier balance. |
+| Low-stock thresholds | Existing Mongo inventory has no PostgreSQL table dependency | `inventory_thresholds` | Per-branch threshold writes and low-stock reads are implemented; thresholds are branch-scoped and audited. |
+| Inventory counts and reconciliation | Existing Mongo inventory has no PostgreSQL table dependency | `inventory_counts`, `inventory_count_lines`, `inventory_balances`, `stock_movements` | Lifecycle is `open → submitted → approved → reconciled`; submissions require every count line, only owners/branch managers can approve, and reconciliation applies snapshot variance to current stock atomically. Pre-reconciliation cancellation and traceable posted reversal are implemented and audited. |
+| Cash/split POS checkout and held bills | `MongoSalesRepository`; `/api/v1/sales*` | `register_shifts`, held and sale tables, `sale_payments`, payment events, tax classes, credit balances | `PostgresSalesRepository` supports cash/split checkout, server-side discounts/taxes, sale numbering, snapshots, stock deduction, pending external payments, callbacks, reversals and held bills. Held bills do not reserve stock. It is opt-in and not normal startup. |
+| Branch transfers | `MongoInventoryRepository`; `/api/v1/inventory/transfers*` | `stock_transfers`, transfer lines/receipts, `stock_in_transit`, `inventory_balances`, `stock_movements` | PostgreSQL supports draft/submit/approve/dispatch/partial receive/reject/complete/cancel. Tests cover business and branch isolation, in-transit and balance reconciliation, mandatory rejection reasons, duplicate/concurrent operations, insufficient stock and rollback. |
+| Cash refunds | `MongoSalesRepository`; `/api/v1/sales/{id}/refunds` | `sale_refunds`, `sale_refund_lines`, `register_shifts`, inventory and movement tables | Opt-in repository supports authorized cash refund, source-sale/line checks, cumulative quantity locking, proportional integer-minor-unit allocation, stock return, shift cash totals, idempotency, append-only refund records, and audit in one transaction. |
+| Authentication | `MongoAuthService`; `/api/v1/auth/*` | `users`, `user_branch_assignments`, `sessions`, `local_setup`, login-attempt tables | `PostgresAuthService` implements setup/register/login/authenticate/logout using restricted-role functions. PostgreSQL setup and registration return generic 202 responses, create no session, and require sign-in; duplicate emails receive the same response. Email ownership is not verified because no delivery provider is configured. PostgreSQL 18.7 tests cover lifecycle, generic duplicate-email responses, and grants. It is not selected in normal startup; MongoDB behavior is unchanged. |
+| Parties, tax and register operations | Mongo party/sales repositories | `parties`, `tax_policies`, `register_shifts` | PostgreSQL parties, one business-wide tax policy, and register-shift operations are implemented through opt-in repositories. Tax-class CRUD, product-specific tax configuration, and live provider reconciliation remain outstanding. |
+
+## Catalogue repository behavior
+
+`PostgresProductRepository` implements the shared `ProductRepository` contract. Construction requires a process-local middleware-verified principal and an assigned branch. Every operation checks that the requested business matches that principal and runs inside `withAuthenticatedPostgresBusinessTransaction` using the restricted pool. It never accepts a business or user identity from a request body. Schema names are validated and quoted; values use PostgreSQL parameters.
+
+The catalogue supports create, list, retrieve, update, and image create/read/delete. SKU uniqueness errors are translated to the same repository conflict error as MongoDB. Product prices are stored as PostgreSQL `BIGINT` minor units and checked for safe conversion to the API's integer representation. The product update contract and `PUT /api/v1/products/{productId}` route are shared by both database implementations.
+
+The PostgreSQL integration test uses PostgreSQL 18.7 and the restricted application role. It exercises repository CRUD, image persistence, SKU conflict handling, business-scope rejection, and Express catalogue routes with middleware-verified identity. It does not constitute production server wiring or a live MongoDB authentication-to-PostgreSQL identity bridge.
+
+## PostgreSQL inventory behavior
+
+`PostgresInventoryRepository` uses the existing authenticated PostgreSQL transaction helper for each operation. It derives tenant identity from the verified principal, fixes the branch at repository construction, checks actor IDs against the principal, and parameterizes all values. Product and branch reads remain behind RLS. Balance changes, stock movement, source document, payable ledger, and audit records commit or roll back together where those documents apply.
+
+Adjustments use an atomic conditional balance update, reject negative stock, and persist idempotency keys. Purchase-order transitions are `draft → approved → partially_received → received`, with `draft → cancelled` and `approved → cancelled` allowed only before any receipt. Drafts are editable; approved or received documents cannot be modified. Receiving locks the PO and outstanding line quantities so multiple deliveries cannot collectively over-receive. Concurrent integration tests use multiple restricted-role connections, including duplicate-key races; receiving also uses idempotency fingerprints to reject changed-content replays.
+
+Product quantity precision defaults to zero and is configurable up to three fractional places. Precision cannot be reduced after product creation. Product-specific unit conversion factors are expressed as base units per purchase unit. Purchase and receiving lines snapshot the unit/factor; one carton can convert to its configured piece count without changing earlier documents when conversion settings change. Converted quantities requiring more than three decimal places are rejected. MongoDB remains whole-quantity-only and rejects decimal inventory input while it is active.
+
+Receiving costs use integer minor-unit document amounts. Inventory average unit cost is `NUMERIC(20,6)` minor units per base unit and is updated in PostgreSQL using weighted-average costing; existing positive stock with unknown cost remains unvalued instead of inventing a historical valuation. Supplier returns use the original receiving cost context, deduct accepted stock and append a payable adjustment. Payable settlements are branch-scoped, idempotent and balance-limited; settlement reversals append compensating financial records without rewriting the original.
+
+Counts capture expected balances at count start. A count must be fully entered, submitted, and approved by an owner or branch manager before reconciliation. Reconciliation computes `counted - snapshot`, applies that variance to the latest balance in one transaction, records a `count_reconciliation` movement for nonzero variance, and rejects any reconciliation that would make stock negative. Cancellation is only allowed before reconciliation; a posted count can be reversed with compensating movements and retained audit history. Per-branch low-stock thresholds are audited.
+
+## PostgreSQL sales behavior
+
+`PostgresSalesRepository` implements the current `SalesRepository` contract for cash and split/partial payment flows. Checkout locks the open register shift and product rows, snapshots sale lines, discounts, tax, customer, staff, branch/business receipt details and payment allocations, then updates stock, writes movements/payment/audit rows, updates shift totals and optionally completes a held sale in one authenticated transaction. Failed stock movement, payment or audit writes roll back the entire checkout. Request fingerprints make duplicate submissions replay the original result and reject changed payloads. Competing submissions are serialized by product/shift locks and the unique sale idempotency key.
+
+Held bills are not stock reservations: holding and cancellation do not touch inventory balances; recall is accepted once and finalizes only through checkout. Hold state transitions are `held → cancelled` or `held → completed`; repeated checkout with the same submission key replays the sale, while a different checkout against a completed hold is rejected. Migration `0012` adds held-bill request fingerprints; preexisting holds receive a conservative sentinel fingerprint and therefore cannot be silently replayed as if their original request had been verified.
+
+Cash refunds lock the original sale before inspecting idempotency and refundable quantities, preventing concurrent duplicate returns from exceeding sold quantities. Refunds restore inventory and cash reconciliation within the same transaction. Sale and line snapshots are protected by database triggers. Payment allocation fields are trigger-protected; reconciliation updates status/provider callbacks separately and payment reversals are append-only. Monetary values use integer minor units with BigInt arithmetic, not floating-point.
+
+Migration `0013` adds split/partial payment allocations, tax classes, line/sale discount snapshots, customer credit balances and movements, provider callback events, payment reversals, and cash variance records. It also adds financial summaries by immutable sale/payment/refund snapshots. The provider boundary is a deterministic simulated adapter with HMAC verification; no live M-Pesa/card network, credentials or callback endpoint is claimed.
+
+The current receipt snapshot includes only business name, branch name/code, cashier name, customer name, line/tax/payment details present in the existing schema; business/branch address, contact, logo and richer staff details need product/schema fields before they can be captured. No M-Pesa/card provider is configured, and no KRA eTIMS compliance or certification is claimed.
+
+## Verification run
+
+- PowerShell `$env:POSTGRES_INTEGRATION_TESTS='1'; npm run test:postgres -w @biasharaone/api -- --maxWorkers=1`: **20 passed** against PostgreSQL 18.7 using the restricted application role.
+- PowerShell `$env:POSTGRES_INTEGRATION_TESTS='1'; $env:MONGODB_INTEGRATION_TESTS='1'; npm run test -w @biasharaone/api -- --no-file-parallelism --maxWorkers=1`: **64 passed across 6 files**.
+- Workspace typecheck: **passed**.
+- Production build: **passed**.
+- `npm run typecheck`: passed for API and desktop.
+- `npm run build`: passed for API and desktop.
+
+## Integrity and schema findings
+
+- Business and branch relationships use composite foreign keys in the PostgreSQL model. Product IDs and SKU values remain business-scoped; product IDs are stored as text and can preserve source identifiers.
+- Monetary fields use integer minor units, generally `BIGINT`. The Node PostgreSQL driver returns `BIGINT` as strings by default; each future repository must perform bounded safe-integer conversion instead of relying on implicit coercion.
+- Inventory balance updates, append-only stock movements, and source documents must remain in one SQL transaction. Negative stock prevention, concurrent updates, and retries need explicit row locking or conditional updates plus persisted idempotency fingerprints.
+- Transfer data spans source and destination branch rows. `stock_transfer_lines` are source-branch scoped while receipt lines are destination-branch scoped. The current PostgreSQL transaction helper binds one branch and the restricted context function validates one assignment; a safe multi-branch transaction design and integration tests are prerequisites to enabling transfer routes.
+- The database checks individual transfer-line accepted/rejected totals but does not by itself prove cumulative receipts never exceed the dispatched quantity. Repositories need locked cumulative checks, and schema constraints/triggers should be considered before production use.
+- Refund lines reference products and refund headers reference a sale, but refund lines do not have a composite foreign key to the original sale lines. The repository must lock and validate original sale lines and cumulative returned quantities; adding a safe forward migration to strengthen this relationship should be evaluated.
+- Purchase-order line totals and receiving/return totals are stored values with nonnegative checks, not database-enforced `quantity × unit_cost` calculations. Repository calculations, safe integer bounds, transaction tests, and reconciliation remain required.
+- MongoDB has no foreign keys. A future migration must preserve source IDs, branch ownership, snapshots, nested line ordering, and history; reconcile balance projections against movements; and stop on unresolved relationships rather than discarding records.
+
+## API integration status and readiness
+
+| Area | Status |
+|---|---|
+| MongoDB default and active runtime | Preserved; no server wiring changed. |
+| PostgreSQL catalogue contract implementation | Implemented and tested with PostgreSQL 18.7 restricted role. |
+| PostgreSQL catalogue routes in normal server startup | Not enabled; `server.ts` still wires Mongo repositories. |
+| PostgreSQL authentication adapter | Implemented and restricted-role tested; not wired into normal startup. |
+| PostgreSQL supplier, purchase-order, linked receiving, supplier-return, inventory conversion, and count-lifecycle routes | Implemented through opt-in repositories and `createApp`; restricted-role suite passes; normal startup remains MongoDB. Desktop screens are wired to these contracts but cannot persist these PostgreSQL-only workflows while MongoDB is the selected backend. |
+| PostgreSQL cash POS, held-bill, and cash-refund routes | Implemented through opt-in `createApp` injection and restricted-role tested; normal startup remains MongoDB. Other payment and credit capabilities remain absent. |
+| PostgreSQL branch-transfer routes | Implemented and restricted-role tested; normal startup remains MongoDB. |
+| Runtime database selection configuration | Deferred until PostgreSQL has complete workflow coverage and an authenticated identity provisioning/synchronization design. |
+| Production data migration / PostgreSQL 9.5 / Railway | Not performed or accessed. |
+
+**Readiness recommendation:** not ready for controlled production data migration or PostgreSQL runtime activation. The current workflow tranche is implemented and tested, but the next gate requires a request-scoped PostgreSQL repository composition because repositories are currently constructed with a verified principal and fixed branch. Establish the Local/Cloud identity lifecycle and runtime pool lifecycle, production-role provisioning, independent encrypted backup/restore, and cross-system reconciliation before a separate cutover task. Migrations are forward-only; migrations `0016`–`0017` add workflow integrity, append-only settlement reversals and approved over-receipt enforcement.

@@ -7,7 +7,7 @@ BiasharaOne is an independent commercial POS and business management platform fo
 The product has two editions:
 
 - **BiasharaOne Local:** a locally installed desktop application that performs core POS operations without internet access.
-- **BiasharaOne Cloud:** a centrally hosted browser service for authorized businesses, with a separate business database per tenant.
+- **BiasharaOne Cloud:** a centrally hosted browser service for authorized businesses, using Supabase-managed PostgreSQL with an initially shared tenant-aware business schema, row-level security (RLS), and server-side authorization.
 - **Platform administration:** an independent control plane for businesses, subscriptions, licences, devices, provisioning, support and operations.
 
 Core sales must remain usable during internet outages. Optional cloud, sync, messaging, payment and tax-service features must fail safely without affecting an already permitted local sale.
