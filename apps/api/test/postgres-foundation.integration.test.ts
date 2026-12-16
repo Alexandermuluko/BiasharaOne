@@ -2094,7 +2094,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       });
       expect(checkout.sale.receiptSnapshot).toMatchObject({
         saleNumber: checkout.sale.saleNumber,
-        business: { id: businessA },
+        business: { id: businessA, name: 'Business A' },
         branch: { id: branchA1 },
         cashier: { id: userA },
         customer: { id: customer.id },
@@ -2304,6 +2304,11 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         idempotencyKey: `pos-refund-${randomUUID()}`,
         lines: [{ productId: product.id, quantity: 1 }]
       };
+      const reportPeriodStart = '2000-01-01T00:00:00.000Z';
+      const reportPeriodEnd = '2100-01-01T00:00:00.000Z';
+      const summaryBeforeRefund = await sales.getFinancialSummary(
+        businessA, branchA1, reportPeriodStart, reportPeriodEnd
+      );
       const refundResponse = await request(api).post(`/api/v1/sales/${saleId}/refunds`)
         .set(auth).send(refundBody).expect(201);
       refundId = refundResponse.body.data.refund.id as string;
@@ -2319,6 +2324,21 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         .find(balance => balance.productId === product.id)?.onHand).toBe(2);
       const refunds = await request(api).get('/api/v1/sale-refunds').set(auth).expect(200);
       expect(refunds.body.data.some((item: { id: string }) => item.id === refundId)).toBe(true);
+      const summaryAfterRefund = await sales.getFinancialSummary(
+        businessA, branchA1, reportPeriodStart, reportPeriodEnd
+      );
+      expect(summaryAfterRefund.netSalesMinor).toBe(summaryBeforeRefund.netSalesMinor - 13500);
+      expect(summaryAfterRefund.confirmedSalesMinor).toBe(summaryBeforeRefund.confirmedSalesMinor - 13500);
+      expect(summaryAfterRefund.refundsMinor).toBe(summaryBeforeRefund.refundsMinor + 13500);
+      const reportResponse = await request(api).get('/api/v1/reports/financial-summary')
+        .set(auth)
+        .query({ from: reportPeriodStart, to: reportPeriodEnd })
+        .expect(200);
+      expect(reportResponse.body.data).toMatchObject({
+        netSalesMinor: summaryAfterRefund.netSalesMinor,
+        confirmedSalesMinor: summaryAfterRefund.confirmedSalesMinor,
+        refundsMinor: summaryAfterRefund.refundsMinor
+      });
 
       const recallHoldResponse = await request(api).post('/api/v1/sales/holds')
         .set(auth)

@@ -173,11 +173,13 @@ export default function App() {
   const [database, setDatabase] = useState('unknown');
   const [products, setProducts] = useState<Product[]>([]);
   const [parties, setParties] = useState<LocalParty[]>([]);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
   const [price, setPrice] = useState('');
   const [productImageFile, setProductImageFile] = useState<File | null>(null);
   const [productImagePreview, setProductImagePreview] = useState('');
+  const [removeCurrentProductImage, setRemoveCurrentProductImage] = useState(false);
   const [importRows, setImportRows] = useState<CatalogueImportRow[]>([]);
   const [isReadingImport, setIsReadingImport] = useState(false);
   const [isConfirmingImport, setIsConfirmingImport] = useState(false);
@@ -697,6 +699,26 @@ export default function App() {
     setIsConfirmingImport(false);
   }
 
+  function startEditingProduct(product: Product) {
+    setEditingProduct(product);
+    setName(product.name);
+    setSku(product.sku ?? '');
+    setPrice((product.priceMinor / 100).toFixed(2));
+    setProductImageFile(null);
+    setRemoveCurrentProductImage(false);
+    setMessage('');
+    document.getElementById('new-product')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancelProductEdit() {
+    setEditingProduct(null);
+    setName('');
+    setSku('');
+    setPrice('');
+    setProductImageFile(null);
+    setRemoveCurrentProductImage(false);
+  }
+
   async function addProduct(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const priceMinor = parseKesToMinorUnits(price);
@@ -707,12 +729,20 @@ export default function App() {
 
     setIsSaving(true);
     try {
-      const result = await window.biasharaOne.createProduct({
+      const input = {
         name: name.trim(),
-        ...(sku.trim() ? { sku: sku.trim() } : {}),
         priceMinor,
         currency: 'KES'
-      });
+      };
+      const result = editingProduct
+        ? await window.biasharaOne.updateProduct(editingProduct.id, {
+            ...input,
+            sku: sku.trim() || null
+          })
+        : await window.biasharaOne.createProduct({
+            ...input,
+            ...(sku.trim() ? { sku: sku.trim() } : {})
+          });
       let imageError = '';
       if (productImageFile) {
         try {
@@ -720,15 +750,21 @@ export default function App() {
         } catch (error) {
           imageError = error instanceof Error ? error.message : 'The product image could not be uploaded.';
         }
+      } else if (editingProduct && removeCurrentProductImage) {
+        try {
+          await window.biasharaOne.removeProductImage(editingProduct.id);
+        } catch (error) {
+          imageError = error instanceof Error ? error.message : 'The product image could not be removed.';
+        }
       }
-      setName('');
-      setSku('');
-      setPrice('');
-      setProductImageFile(null);
+      const wasEditing = Boolean(editingProduct);
+      cancelProductEdit();
       await refresh(currentUser?.role);
-      setMessage(imageError ? `Product saved, but its image could not be uploaded: ${imageError}` : 'Product added to your local catalogue.');
+      setMessage(imageError
+        ? `Product ${wasEditing ? 'updated' : 'saved'}, but its image could not be changed: ${imageError}`
+        : wasEditing ? 'Product changes saved.' : 'Product added to your local catalogue.');
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Product could not be created.');
+      setMessage(error instanceof Error ? error.message : 'Product could not be saved.');
     } finally {
       setIsSaving(false);
     }
@@ -1373,10 +1409,11 @@ export default function App() {
             </div>
             <div className="receipt-paper">
               <header className="receipt-header">
-                <strong>BiasharaOne</strong>
+                <strong>{completedReceipt.sale.receiptSnapshot?.business.name ?? 'Business'}</strong>
+                {completedReceipt.sale.receiptSnapshot?.branch.name && <span>{completedReceipt.sale.receiptSnapshot.branch.name}</span>}
                 <span>LOCAL SALE RECEIPT</span>
                 <small>{new Intl.DateTimeFormat('en-KE', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Nairobi' }).format(new Date(completedReceipt.sale.createdAt))}</small>
-                <small>Receipt {completedReceipt.sale.id}</small>
+                <small>Receipt {completedReceipt.sale.receiptSnapshot?.saleNumber ?? completedReceipt.sale.id}</small>
                 <small>Cashier: {currentUser.fullName}</small>
                 <small>Customer: {completedReceipt.sale.customerName || 'Walk-in customer'}</small>
               </header>
@@ -1612,8 +1649,8 @@ export default function App() {
           <section className="workspace-grid" id="products">
           <article className="panel product-panel" id="new-product">
             <div className="panel-heading">
-              <div><p className="panel-eyebrow">CATALOGUE</p><h2>Add a product</h2><p className="panel-description">Add an item to your local catalogue.</p></div>
-              <span className="heading-icon"><Icon name="plus" size={19} /></span>
+              <div><p className="panel-eyebrow">CATALOGUE</p><h2>{editingProduct ? 'Edit product' : 'Add a product'}</h2><p className="panel-description">{editingProduct ? 'Update the product name, price or image.' : 'Add an item to your local catalogue.'}</p></div>
+              <span className="heading-icon"><Icon name={editingProduct ? 'settings' : 'plus'} size={19} /></span>
             </div>
             {canManageCatalogue ? <form onSubmit={addProduct} className="product-form">
               <label>Product name<input value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Maize flour 2kg" maxLength={160} required /></label>
@@ -1621,13 +1658,21 @@ export default function App() {
               <label>Price <span className="currency-hint">KES</span><input value={price} onChange={event => setPrice(event.target.value)} placeholder="0.00" inputMode="decimal" aria-describedby="price-help" required /></label>
               <small id="price-help" className="field-help">Enter the price in shillings. For example, 250.00.</small>
               <label className="image-upload-label">Product image <span className="optional-label">OPTIONAL</span>
-                <input type="file" accept="image/jpeg,image/png,image/webp" onChange={event => setProductImageFile(event.target.files?.[0] ?? null)} />
+                <input type="file" accept="image/jpeg,image/png,image/webp" onChange={event => {
+                  setProductImageFile(event.target.files?.[0] ?? null);
+                  setRemoveCurrentProductImage(false);
+                }} />
               </label>
               <small className="field-help">JPEG, PNG or WebP. Images are resized and compressed before upload.</small>
               {productImagePreview && <img className="product-image-preview" src={productImagePreview} alt="Selected product preview" />}
+              {editingProduct && <div className="current-product-image">
+                <span>Current image</span><ProductPhoto productId={editingProduct.id} className="product-image-preview" />
+                <label className="tax-inclusive-choice"><input type="checkbox" checked={removeCurrentProductImage} disabled={Boolean(productImageFile)} onChange={event => setRemoveCurrentProductImage(event.target.checked)} /><span><strong>Remove current image</strong><small>Applied when you save these product changes.</small></span></label>
+              </div>}
               <button className="primary-button" type="submit" disabled={!apiOnline || isSaving}>
-                <Icon name="plus" size={17} />{isSaving ? 'Saving product…' : 'Save product'}
+                <Icon name={editingProduct ? 'settings' : 'plus'} size={17} />{isSaving ? 'Saving product…' : editingProduct ? 'Save changes' : 'Save product'}
               </button>
+              {editingProduct && <button className="secondary-button cancel-party-edit" type="button" onClick={cancelProductEdit} disabled={isSaving}>Cancel editing</button>}
             </form> : <div className="empty-state permission-empty"><span className="empty-icon"><Icon name="box" size={22} /></span><strong>Catalogue access is read-only</strong><p>Your role can view products but cannot add or change them.</p></div>}
             <p className="form-message" role="status">{message}</p>
           </article>
@@ -1643,11 +1688,12 @@ export default function App() {
             </div>
             {filteredProducts.length > 0 ? <div className="table-wrap">
               <table className="product-table">
-                <thead><tr><th>PRODUCT</th><th>PRICE</th><th>STATUS</th></tr></thead>
+                <thead><tr><th>PRODUCT</th><th>PRICE</th><th>STATUS</th>{canManageCatalogue && <th>ACTION</th>}</tr></thead>
                 <tbody>{filteredProducts.map(product => <tr key={product.id}>
                   <td><div className="product-cell"><ProductPhoto productId={product.id} className="product-avatar" /><span className="product-name-wrap"><strong>{product.name}</strong><small>{product.sku || 'No SKU assigned'}</small></span></div></td>
                   <td className="price-cell">{product.currency} {(product.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                   <td><span className={product.active ? 'product-status active' : 'product-status inactive'}><span />{product.active ? 'Active' : 'Inactive'}</span></td>
+                  {canManageCatalogue && <td><button className="quiet-button" type="button" onClick={() => startEditingProduct(product)} aria-label={`Edit ${product.name}`}>Edit</button></td>}
                 </tr>)}</tbody>
               </table>
             </div> : <div className="empty-state">

@@ -50,6 +50,7 @@ export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, c
     .map(line => ({ productId: line.productId, quantity: line.returnQuantity }));
   const estimatedRefundMinor = selectedLines.reduce((total, line) => total + line.allocatedAmount, 0);
   const refundAmountValid = Number.isSafeInteger(estimatedRefundMinor) && estimatedRefundMinor >= 0;
+  const netSalesMinor = sales.reduce((total, sale) => total + sale.totalMinor - (sale.refundedMinor ?? 0), 0);
 
   async function submitRefund(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -99,9 +100,10 @@ export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, c
         <div><p className="panel-eyebrow">RECENT ACTIVITY</p><h2>Recent sales <span className="item-count">{sales.length}</span></h2></div>
         <span className="purchase-list-note">Latest 100</span>
       </div>
+      <div className="sale-net-summary"><span>Net sales · latest 100 listed sales</span><strong>{formatKes(netSalesMinor)}</strong></div>
       {sales.length ? <div className="table-wrap">
         <table className="product-table pos-history-table">
-          <thead><tr><th>TIME</th><th>SALE</th><th>ITEMS</th><th>STATUS</th><th>REFUNDED</th><th>TOTAL</th><th /></tr></thead>
+          <thead><tr><th>TIME</th><th>SALE</th><th>ITEMS</th><th>STATUS</th><th>REFUNDED</th><th>NET TOTAL</th><th /></tr></thead>
           <tbody>{sales.map(sale => {
             const canSelect = sale.lines.some(line => (line.returnedQuantity ?? 0) < line.quantity);
             return <tr key={sale.id}>
@@ -110,7 +112,7 @@ export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, c
               <td>{sale.lines.reduce((sum, line) => sum + line.quantity, 0)}</td>
               <td>{sale.status === 'refunded' ? 'Refunded' : sale.status === 'partially_refunded' ? 'Partial refund' : 'Completed'}</td>
               <td>{formatKes(sale.refundedMinor ?? 0)}</td>
-              <td className="price-cell">{formatKes(sale.totalMinor)}</td>
+              <td className="price-cell">{formatKes(sale.totalMinor - (sale.refundedMinor ?? 0))}<small className="sale-gross-total">of {formatKes(sale.totalMinor)}</small></td>
               <td><button
                 className="quiet-button"
                 type="button"

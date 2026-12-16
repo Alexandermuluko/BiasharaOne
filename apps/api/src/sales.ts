@@ -396,6 +396,7 @@ export interface FinancialSummary {
   totalSalesMinor: number;
   confirmedSalesMinor: number;
   refundsMinor: number;
+  netSalesMinor: number;
   discountsMinor: number;
   taxMinor: number;
   cashCollectedMinor: number;

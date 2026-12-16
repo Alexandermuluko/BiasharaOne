@@ -1716,7 +1716,7 @@ export class PostgresSalesRepository implements SalesRepository {
       }>(`
         SELECT
           COALESCE(sum(total_minor), 0)::text AS total_sales,
-          COALESCE(sum(CASE WHEN status = 'completed' THEN total_minor ELSE 0 END), 0)::text AS confirmed_sales,
+          COALESCE(sum(total_minor - refunded_minor), 0)::text AS confirmed_sales,
           COALESCE((SELECT sum(total_refund_minor) FROM ${this.schema}.sale_refunds
             WHERE business_id = $1 AND branch_id = $2 AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS refunds,
           COALESCE(sum(discount_minor), 0)::text AS discounts,
@@ -1745,6 +1745,7 @@ export class PostgresSalesRepository implements SalesRepository {
         totalSalesMinor: toMinor(row?.total_sales ?? '0'),
         confirmedSalesMinor: toMinor(row?.confirmed_sales ?? '0'),
         refundsMinor: toMinor(row?.refunds ?? '0'),
+        netSalesMinor: toMinor(row?.total_sales ?? '0') - toMinor(row?.refunds ?? '0'),
         discountsMinor: toMinor(row?.discounts ?? '0'),
         taxMinor: toMinor(row?.tax ?? '0'),
         cashCollectedMinor: toMinor(row?.cash ?? '0'),

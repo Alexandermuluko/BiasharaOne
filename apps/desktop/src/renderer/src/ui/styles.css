@@ -260,6 +260,9 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .product-name-wrap strong { overflow: hidden; color: #38493e; font-size: 10px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .product-name-wrap small { overflow: hidden; color: #9ba69e; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .price-cell { color: #34493b !important; font-size: 11px !important; font-weight: 700; white-space: nowrap; }
+.sale-net-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; padding: 10px 12px; border: 1px solid #e6eee6; border-radius: 8px; color: #617166; background: #f7faf7; font-size: 10px; }
+.sale-net-summary strong { color: #315b43; font-size: 13px; }
+.sale-gross-total { display: block; margin-top: 2px; color: #929e95; font-size: 8px; font-weight: 400; }
 .product-status { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 20px; font-size: 9px; font-weight: 700; white-space: nowrap; }
 .product-status span { width: 5px; height: 5px; border-radius: 50%; }
 .product-status.active { color: #43835b; background: #edf7ee; }
@@ -442,6 +445,7 @@ img.pos-product-icon { object-fit: cover; }
 .image-upload-label input[type="file"], .import-file-label input[type="file"] { width: 100%; min-height: 37px; padding: 7px; border: 1px dashed #cbd9ce; border-radius: 7px; color: #607466; background: #f9fbf9; font-size: 10px; }
 .image-upload-label input[type="file"] { grid-column: 1 / -1; }
 .product-image-preview { width: 100%; max-height: 180px; object-fit: contain; border: 1px solid #e8eee8; border-radius: 8px; background: #f8faf8; }
+.current-product-image { display: grid; gap: 7px; color: #829087; font-size: 9px; }
 .catalogue-import-panel { margin-top: 14px; }
 .import-file-label { display: grid; max-width: 430px; gap: 7px; color: #526259; font-size: 10px; font-weight: 700; }
 .import-review { display: grid; gap: 10px; margin-top: 17px; }

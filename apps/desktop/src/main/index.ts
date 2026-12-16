@@ -400,6 +400,31 @@ ipcMain.handle('products:create', async (event, input: unknown) => {
   return response.json();
 });
 
+ipcMain.handle('products:update', async (event, productId: unknown, input: unknown) => {
+  const token = getBearerToken(event);
+  if (!token) throw new Error('Sign in to update products.');
+  if (typeof productId !== 'string' || !productId.trim() || productId.length > 64) {
+    throw new Error('Select a valid product.');
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid product update data.');
+  const product = input as Record<string, unknown>;
+  if (product.name !== undefined && typeof product.name !== 'string') throw new Error('Enter a valid product name.');
+  if (product.sku !== undefined && product.sku !== null && typeof product.sku !== 'string') {
+    throw new Error('Enter a valid product SKU.');
+  }
+  if (product.priceMinor !== undefined && (typeof product.priceMinor !== 'number' || !Number.isSafeInteger(product.priceMinor))) {
+    throw new Error('Enter a valid product price.');
+  }
+  const response = await fetch(`${API_BASE_URL}/api/v1/products/${encodeURIComponent(productId.trim())}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...getBranchHeaders() },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(5000)
+  });
+  if (!response.ok) throw await getApiError(response, 'Unable to update product. Check the product details and API status.');
+  return response.json();
+});
+
 ipcMain.handle('products:image:get', async (event, productId: unknown) => {
   const token = getBearerToken(event);
   if (!token) throw new Error('Sign in to load product images.');

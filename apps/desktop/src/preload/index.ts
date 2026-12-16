@@ -42,6 +42,15 @@ export type LocalProduct = {
   active: boolean;
 };
 
+export type LocalProductUpdate = {
+  name?: string;
+  sku?: string | null;
+  priceMinor?: number;
+  currency?: string;
+  quantityPrecision?: number;
+  active?: boolean;
+};
+
 export type LocalAuthStatus = {
   authenticated: boolean;
   setupRequired: boolean;
@@ -175,6 +184,11 @@ export type LocalSale = {
   totalMinor: number;
   refundedMinor?: number;
   createdAt: string;
+  receiptSnapshot?: {
+    saleNumber: string;
+    business: { id: string; name: string };
+    branch: { id: string; name: string; code: string };
+  };
 };
 
 export type LocalHeldSale = {
@@ -409,6 +423,8 @@ const biasharaOne = {
   clearRememberedCredentials: (): Promise<void> => ipcRenderer.invoke('auth:forget'),
   listProducts: (): Promise<{ data: LocalProduct[] }> => ipcRenderer.invoke('products:list'),
   createProduct: (input: { name: string; sku?: string; priceMinor: number; currency?: string }): Promise<{ data: LocalProduct }> => ipcRenderer.invoke('products:create', input),
+  updateProduct: (productId: string, input: LocalProductUpdate): Promise<{ data: LocalProduct }> =>
+    ipcRenderer.invoke('products:update', productId, input),
   getProductImage: (productId: string): Promise<{ data: { contentType: string; dataBase64: string } | null }> =>
     ipcRenderer.invoke('products:image:get', productId),
   setProductImage: (productId: string, input: { contentType: 'image/jpeg' | 'image/png' | 'image/webp'; dataBase64: string }): Promise<void> =>
