@@ -371,14 +371,14 @@ img.pos-product-icon { object-fit: cover; }
     overflow-y: auto;
     align-content: start;
     padding-right: 4px;
+    overscroll-behavior: contain;
     scrollbar-gutter: stable;
   }
   .pos-checkout-column {
-    position: sticky;
-    top: 14px;
-    max-height: calc(100vh - 28px);
+    max-height: calc(100vh - 220px);
     overflow-y: auto;
     padding-right: 4px;
+    overscroll-behavior: contain;
     scrollbar-gutter: stable;
   }
 }
