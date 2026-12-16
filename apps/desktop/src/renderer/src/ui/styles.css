@@ -124,8 +124,9 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .product-form textarea::placeholder { color: #b2bcb4; }
 .textarea-label { align-items: start !important; }
 .party-address { display: block; margin-top: 3px; color: #9ba69e; font-size: 9px; }
-.party-table { min-width: 650px; }
+.party-table { min-width: 800px; }
 .party-table th:last-child, .party-table td:last-child { text-align: right; }
+.party-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; flex-wrap: wrap; }
 .party-edit-button { min-width: 48px; min-height: 27px; padding: 0 8px; border: 1px solid #e1e9e1; border-radius: 6px; color: #52745c; background: #fff; font-size: 9px; font-weight: 700; cursor: pointer; }
 .party-edit-button:hover { border-color: #b7cbbd; background: #f7fbf7; }
 .party-readonly-label { color: #a0aaa2; font-size: 8px; }

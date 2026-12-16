@@ -1266,12 +1266,14 @@ export class PostgresSalesRepository implements SalesRepository {
       const shift = shiftResult.rows[0];
       if (!shift) throw new SaleRefundRegisterRequiredError();
 
-      const payment = await client.query(`
-        SELECT 1 FROM ${this.schema}.sale_payments
+      const payment = await client.query<{ id: string }>(`
+        SELECT id FROM ${this.schema}.sale_payments
         WHERE business_id = $1 AND branch_id = $2 AND sale_id = $3
           AND tender = 'cash' AND status = 'confirmed'
       `, [command.businessId, command.branchId, sale.id]);
-      if (!payment.rowCount) throw new SaleRefundNotFoundError();
+      const creditMinor = toMinor(sale.credit_minor);
+      if (!payment.rowCount && creditMinor === 0) throw new SaleRefundNotFoundError();
+      if (creditMinor > 0 && !sale.customer_id) throw new SaleCustomerNotFoundError();
 
       const lineResult = await client.query<SaleLineRow>(`
         SELECT product_id, product_name, sku, quantity, unit_price_minor,
@@ -1306,9 +1308,25 @@ export class PostgresSalesRepository implements SalesRepository {
           amountMinor
         });
       }
+      let customerBalanceBeforeMinor = 0;
+      let customerCreditOffsetMinor = 0;
+      if (creditMinor > 0 && sale.customer_id) {
+        const account = await client.query<{ balance_minor: string }>(`
+          SELECT balance_minor::text AS balance_minor
+          FROM ${this.schema}.customer_account_balances
+          WHERE business_id = $1 AND branch_id = $2 AND customer_id = $3
+          FOR UPDATE
+        `, [command.businessId, command.branchId, sale.customer_id]);
+        customerBalanceBeforeMinor = toMinor(account.rows[0]?.balance_minor ?? '0');
+        if (customerBalanceBeforeMinor < 0) throw new SaleAmountError();
+        customerCreditOffsetMinor = Math.min(totalRefundMinor, customerBalanceBeforeMinor);
+      }
+      const cashRefundMinor = totalRefundMinor - customerCreditOffsetMinor;
       const availableCash = BigInt(shift.opening_float_minor) +
         BigInt(shift.cash_sales_minor) - BigInt(shift.cash_refunds_minor);
-      if (availableCash < BigInt(totalRefundMinor)) throw new SaleRefundInsufficientCashError();
+      if (cashRefundMinor > 0 && availableCash < BigInt(cashRefundMinor)) {
+        throw new SaleRefundInsufficientCashError();
+      }
 
       const refundId = randomUUID();
       const refundNumber = `RF-${refundId.replaceAll('-', '').slice(0, 10).toUpperCase()}`;
@@ -1384,12 +1402,32 @@ export class PostgresSalesRepository implements SalesRepository {
           original.refunded_minor, line.productId
         ]);
       }
+      if (customerCreditOffsetMinor > 0 && sale.customer_id) {
+        const balanceAfter = customerBalanceBeforeMinor - customerCreditOffsetMinor;
+        const balanceUpdate = await client.query(`
+          UPDATE ${this.schema}.customer_account_balances
+          SET balance_minor = $4, updated_at = now()
+          WHERE business_id = $1 AND branch_id = $2 AND customer_id = $3
+        `, [command.businessId, command.branchId, sale.customer_id, balanceAfter]);
+        if (balanceUpdate.rowCount !== 1) throw new SaleCustomerNotFoundError();
+        await client.query(`
+          INSERT INTO ${this.schema}.customer_account_movements (
+            id, business_id, branch_id, customer_id, movement_type,
+            debit_minor, credit_minor, balance_after_minor,
+            source_document_id, actor_id, idempotency_key, created_at
+          ) VALUES ($1, $2, $3, $4, 'refund', 0, $5, $6, $7, $8, $9, $10)
+        `, [
+          randomUUID(), command.businessId, command.branchId, sale.customer_id,
+          customerCreditOffsetMinor, balanceAfter, refundId, command.actorId,
+          `credit-refund:${refundId}`, createdAt
+        ]);
+      }
       const newRefundedMinor = toMinor(sale.refunded_minor) + totalRefundMinor;
       if (!Number.isSafeInteger(newRefundedMinor)) throw new SaleAmountError();
       const status = lineResult.rows.every(line =>
         (saleLines.get(line.product_id)?.returned_quantity ?? line.returned_quantity) >= line.quantity
       ) ? 'refunded' : 'partially_refunded';
-      const newPaidMinor = Math.max(0, toMinor(sale.paid_minor) - totalRefundMinor);
+      const newPaidMinor = Math.max(0, toMinor(sale.paid_minor) - cashRefundMinor);
       const newOutstandingMinor = Math.max(
         0,
         toMinor(sale.total_minor) - newRefundedMinor - newPaidMinor - toMinor(sale.credit_minor)
@@ -1407,7 +1445,7 @@ export class PostgresSalesRepository implements SalesRepository {
         UPDATE ${this.schema}.register_shifts
         SET cash_refunds_minor = cash_refunds_minor + $4
         WHERE business_id = $1 AND branch_id = $2 AND id = $3 AND status = 'open'
-      `, [command.businessId, command.branchId, shift.id, totalRefundMinor]);
+      `, [command.businessId, command.branchId, shift.id, cashRefundMinor]);
       if (shiftUpdate.rowCount !== 1) throw new SaleRefundRegisterRequiredError();
       await this.writeAudit(client, 'sales.refund_created', refundId);
       return {

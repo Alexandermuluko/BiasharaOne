@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, safeStorage, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, safeStorage, shell, type IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
@@ -553,7 +553,7 @@ ipcMain.handle('parties:update', async (event, partyId: unknown, input: unknown)
   }
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid contact update data.');
   const update = input as Record<string, unknown>;
-  const allowedFields = ['name', 'phone', 'email', 'address', 'notes', 'active'];
+  const allowedFields = ['name', 'phone', 'email', 'address', 'notes', 'active', 'creditLimitMinor'];
   if (
     Object.keys(update).length === 0 ||
     Object.keys(update).some(field => !allowedFields.includes(field)) ||
@@ -562,7 +562,13 @@ ipcMain.handle('parties:update', async (event, partyId: unknown, input: unknown)
     (update.email !== undefined && typeof update.email !== 'string') ||
     (update.address !== undefined && typeof update.address !== 'string') ||
     (update.notes !== undefined && typeof update.notes !== 'string') ||
-    (update.active !== undefined && typeof update.active !== 'boolean')
+    (update.active !== undefined && typeof update.active !== 'boolean') ||
+    (update.creditLimitMinor !== undefined && (
+      typeof update.creditLimitMinor !== 'number' ||
+      !Number.isSafeInteger(update.creditLimitMinor) ||
+      update.creditLimitMinor < 0 ||
+      update.creditLimitMinor > 2_000_000_000
+    ))
   ) {
     throw new Error('Enter valid customer or supplier details.');
   }
@@ -574,6 +580,95 @@ ipcMain.handle('parties:update', async (event, partyId: unknown, input: unknown)
   });
   if (!response.ok) throw await getApiError(response, 'Unable to update the customer or supplier.');
   return response.json();
+});
+
+ipcMain.handle('customers:repay', async (event, input: unknown) => {
+  const token = getBearerToken(event);
+  if (!token) throw new Error('Sign in to record a customer repayment.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid customer repayment data.');
+  const repayment = input as Record<string, unknown>;
+  if (
+    typeof repayment.customerId !== 'string' ||
+    repayment.customerId.trim().length === 0 ||
+    repayment.customerId.length > 64 ||
+    typeof repayment.amountMinor !== 'number' ||
+    !Number.isSafeInteger(repayment.amountMinor) ||
+    repayment.amountMinor < 1 ||
+    repayment.amountMinor > 2_000_000_000 ||
+    (repayment.tender !== 'cash' && repayment.tender !== 'bank') ||
+    (repayment.reference !== undefined && (
+      typeof repayment.reference !== 'string' || repayment.reference.trim().length > 160
+    )) ||
+    typeof repayment.idempotencyKey !== 'string' ||
+    repayment.idempotencyKey.trim().length < 8 ||
+    repayment.idempotencyKey.length > 128
+  ) {
+    throw new Error('Enter a valid amount, payment method, and customer repayment reference.');
+  }
+  const response = await fetch(`${API_BASE_URL}/api/v1/customers/repayments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...getBranchHeaders() },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw await getApiError(response, 'Unable to record this customer repayment.');
+  return response.json();
+});
+
+ipcMain.handle('customers:payment-prompt', async (event, input: unknown) => {
+  if (!getBearerToken(event)) throw new Error('Sign in to prepare a customer payment reminder.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid payment reminder data.');
+  const reminder = input as Record<string, unknown>;
+  if (
+    typeof reminder.customerName !== 'string' ||
+    reminder.customerName.trim().length === 0 ||
+    reminder.customerName.trim().length > 160 ||
+    typeof reminder.amountMinor !== 'number' ||
+    !Number.isSafeInteger(reminder.amountMinor) ||
+    reminder.amountMinor < 1 ||
+    reminder.amountMinor > 2_000_000_000 ||
+    (reminder.phone !== undefined && typeof reminder.phone !== 'string') ||
+    (reminder.email !== undefined && typeof reminder.email !== 'string')
+  ) {
+    throw new Error('Enter a customer name, valid balance, and contact details.');
+  }
+
+  const amount = (reminder.amountMinor / 100).toFixed(2);
+  const message = `Hello ${reminder.customerName.trim()}, our records show an outstanding balance of KES ${amount}. Please contact us to arrange payment. Thank you.`;
+  let channel: 'whatsapp' | 'email';
+  let target: string;
+
+  if (typeof reminder.phone === 'string' && reminder.phone.trim()) {
+    let phone = reminder.phone.replace(/\D/g, '');
+    if (!reminder.phone.trim().startsWith('+')) {
+      if (phone.startsWith('00')) {
+        phone = phone.slice(2);
+      } else if (phone.startsWith('0') && phone.length === 10) {
+        phone = `254${phone.slice(1)}`;
+      } else if (phone.length === 9) {
+        phone = `254${phone}`;
+      }
+    }
+    if (!/^\d{7,15}$/.test(phone)) {
+      throw new Error('Enter the customer phone number with a country code to prepare a WhatsApp reminder.');
+    }
+    const url = new URL(`https://wa.me/${phone}`);
+    url.searchParams.set('text', message);
+    target = url.toString();
+    channel = 'whatsapp';
+  } else if (
+    typeof reminder.email === 'string' &&
+    reminder.email.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(reminder.email)
+  ) {
+    target = `mailto:${encodeURIComponent(reminder.email)}?subject=${encodeURIComponent('Payment reminder')}&body=${encodeURIComponent(message)}`;
+    channel = 'email';
+  } else {
+    throw new Error('Add a valid customer phone number or email address before preparing a reminder.');
+  }
+
+  await shell.openExternal(target);
+  return { channel };
 });
 
 ipcMain.handle('inventory:list', async (event) => {
@@ -1304,12 +1399,29 @@ ipcMain.handle('sales:checkout', async (event, input: unknown) => {
     }) ||
     new Set((checkout.lines as Array<{ productId: string }>).map(line => line.productId)).size !== checkout.lines.length ||
     (checkout.customerId !== undefined && typeof checkout.customerId !== 'string') ||
-    typeof checkout.cashTenderedMinor !== 'number' ||
-    !Number.isSafeInteger(checkout.cashTenderedMinor) ||
-    checkout.cashTenderedMinor < 0 ||
-    checkout.cashTenderedMinor > 2_000_000_000
+    (checkout.cashTenderedMinor !== undefined && (
+      typeof checkout.cashTenderedMinor !== 'number' ||
+      !Number.isSafeInteger(checkout.cashTenderedMinor) ||
+      checkout.cashTenderedMinor < 0 ||
+      checkout.cashTenderedMinor > 2_000_000_000
+    )) ||
+    (checkout.payments !== undefined && (
+      !Array.isArray(checkout.payments) ||
+      checkout.payments.length === 0 ||
+      checkout.payments.length > 10 ||
+      checkout.payments.some(payment => {
+        if (!payment || typeof payment !== 'object' || Array.isArray(payment)) return true;
+        const allocation = payment as Record<string, unknown>;
+        return !['cash', 'mpesa', 'card', 'bank', 'credit'].includes(String(allocation.tender)) ||
+          typeof allocation.amountMinor !== 'number' ||
+          !Number.isSafeInteger(allocation.amountMinor) ||
+          allocation.amountMinor < 0 ||
+          allocation.amountMinor > 2_000_000_000;
+      })
+    )) ||
+    (checkout.cashTenderedMinor === undefined && checkout.payments === undefined)
   ) {
-    throw new Error('Select unique products, valid quantities, and a valid cash amount before checkout.');
+    throw new Error('Select unique products, valid quantities, and a valid cash amount or payment allocation before checkout.');
   }
   const response = await fetch(`${API_BASE_URL}/api/v1/sales`, {
     method: 'POST',

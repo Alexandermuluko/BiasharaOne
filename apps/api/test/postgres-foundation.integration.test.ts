@@ -1993,7 +1993,14 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     });
     const customer = await parties.create(businessA, {
       kind: 'customer',
-      name: `POS customer ${randomUUID().slice(0, 6)}`
+      name: `POS customer ${randomUUID().slice(0, 6)}`,
+      phone: '+254700000000',
+      email: 'pos-customer@example.invalid',
+      creditLimitMinor: 20000
+    });
+    expect(await parties.getById(businessA, customer.id)).toMatchObject({
+      customerBalanceMinor: 0,
+      creditLimitMinor: 20000
     });
     const opening = await inventory.adjust({
       businessId: businessA,
@@ -2031,6 +2038,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     let saleId: string | undefined;
     let completedSaleId: string | undefined;
     const advancedSaleIds: string[] = [];
+    const additionalRefundIds: string[] = [];
     let refundId: string | undefined;
     let rollbackTriggerCreated = false;
     const rollbackFunction = `"${testSchema}".fail_pos_stock_movement`;
@@ -2213,23 +2221,13 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       });
       expect(reversal).toMatchObject({ amountMinor: 1000, status: 'confirmed' });
 
-      await withAuthenticatedPostgresBusinessTransaction(
-        admin, authenticatedUserA, branchA1,
-        client => client.query(
-          'UPDATE parties SET credit_limit_minor = 20000 WHERE business_id = $1 AND id = $2',
-          [businessA, customer.id]
-        ),
-        { schemaName: testSchema }
-      );
-      const creditCheckout = await sales.checkout({
+      const creditCheckoutResponse = await request(api).post('/api/v1/sales').set(auth).send({
         submissionKey: `pos-credit-${randomUUID()}`,
         customerId: customer.id,
         lines: [{ productId: product.id, quantity: 1 }],
-        payments: [{ tender: 'credit', amountMinor: 13500, idempotencyKey: `credit-${randomUUID()}` }],
-        businessId: businessA,
-        branchId: branchA1,
-        actorId: userA
-      });
+        payments: [{ tender: 'credit', amountMinor: 13500, idempotencyKey: `credit-${randomUUID()}` }]
+      }).expect(201);
+      const creditCheckout = creditCheckoutResponse.body.data as Awaited<ReturnType<typeof sales.checkout>>;
       advancedSaleIds.push(creditCheckout.sale.id);
       expect(creditCheckout.sale).toMatchObject({
         customerId: customer.id,
@@ -2238,17 +2236,47 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         paidMinor: 0,
         outstandingMinor: 0
       });
-      const repayment = await sales.repayCustomerAccount?.({
-        businessId: businessA,
-        branchId: branchA1,
-        actorId: userA,
+      expect(await parties.getById(businessA, customer.id)).toMatchObject({
+        customerBalanceMinor: 13500,
+        creditLimitMinor: 20000
+      });
+      await request(api).post('/api/v1/sales').set(auth).send({
+        submissionKey: `pos-credit-over-limit-${randomUUID()}`,
+        customerId: customer.id,
+        lines: [{ productId: product.id, quantity: 1 }],
+        payments: [{ tender: 'credit', amountMinor: 13500 }]
+      }).expect(409);
+      const repaymentResponse = await request(api).post('/api/v1/customers/repayments').set(auth).send({
         customerId: customer.id,
         amountMinor: 2500,
         tender: 'cash',
         reference: 'COUNTER-PART-PAYMENT',
         idempotencyKey: `customer-repayment-${randomUUID()}`
-      });
+      }).expect(201);
+      const repayment = repaymentResponse.body.data as { customerId: string; balanceAfterMinor: number };
       expect(repayment).toMatchObject({ customerId: customer.id, balanceAfterMinor: 11000 });
+      expect(await parties.getById(businessA, customer.id)).toMatchObject({
+        customerBalanceMinor: 11000,
+        creditLimitMinor: 20000
+      });
+      const creditRefundResponse = await request(api).post(`/api/v1/sales/${creditCheckout.sale.id}/refunds`)
+        .set(auth).send({
+          reason: 'Customer returned the account-sale item',
+          idempotencyKey: `pos-credit-refund-${randomUUID()}`,
+          lines: [{ productId: product.id, quantity: 1 }]
+        }).expect(201);
+      additionalRefundIds.push(creditRefundResponse.body.data.refund.id as string);
+      expect(creditRefundResponse.body.data).toMatchObject({
+        refund: { totalRefundMinor: 13500 },
+        sale: { status: 'refunded', refundedMinor: 13500 }
+      });
+      expect(await parties.getById(businessA, customer.id)).toMatchObject({
+        customerBalanceMinor: 0,
+        creditLimitMinor: 20000
+      });
+      expect(await sales.getCurrentShift(businessA, branchA1)).toMatchObject({
+        cashRefundsMinor: 2500
+      });
       const summary = await sales.getFinancialSummary?.(
         businessA, branchA1,
         new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
@@ -2258,7 +2286,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         businessId: businessA,
         branchId: branchA1,
         pendingPaymentMinor: 0,
-        outstandingCustomerMinor: 11000
+        outstandingCustomerMinor: 0
       });
 
       const idempotentReplay = await request(api).post('/api/v1/sales')
@@ -2321,7 +2349,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       expect(refundReplay.body.data.refund.id).toBe(refundId);
       expect(refundReplay.body.data.movements).toHaveLength(1);
       expect((await inventory.listBalances(businessA, branchA1))
-        .find(balance => balance.productId === product.id)?.onHand).toBe(2);
+        .find(balance => balance.productId === product.id)?.onHand).toBe(3);
       const refunds = await request(api).get('/api/v1/sale-refunds').set(auth).expect(200);
       expect(refunds.body.data.some((item: { id: string }) => item.id === refundId)).toBe(true);
       const summaryAfterRefund = await sales.getFinancialSummary(
@@ -2382,7 +2410,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       );
       expect(heldState.rows[0]).toEqual({ status: 'completed', completed_sale_id: completedSaleId });
       expect((await inventory.listBalances(businessA, branchA1))
-        .find(balance => balance.productId === product.id)?.onHand).toBe(1);
+        .find(balance => balance.productId === product.id)?.onHand).toBe(2);
 
       const appClient = await app.connect();
       try {
@@ -2440,7 +2468,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       });
       expect(failedCheckout.status).toBe(500);
       expect((await inventory.listBalances(businessA, branchA1))
-        .find(balance => balance.productId === product.id)?.onHand).toBe(1);
+        .find(balance => balance.productId === product.id)?.onHand).toBe(2);
       expect(await sales.getCurrentShift(businessA, branchA1)).toMatchObject({
         cashSalesMinor: beforeFailedCheckout?.cashSalesMinor
       });
@@ -2451,9 +2479,9 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       rollbackTriggerCreated = false;
 
       const closeResponse = await request(api).post('/api/v1/registers/close')
-        .set(auth).send({ countedCashMinor: 81000 }).expect(200);
+        .set(auth).send({ countedCashMinor: 78500 }).expect(200);
       expect(closeResponse.body.data).toMatchObject({
-        expectedCashMinor: 81000,
+        expectedCashMinor: 78500,
         varianceMinor: 0,
         status: 'closed'
       });
@@ -2482,6 +2510,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
               ...saleIds,
               ...heldIds,
               ...(refundId ? [refundId] : []),
+              ...additionalRefundIds,
               ...(shiftId ? [shiftId] : []),
               ...(taxPolicyId ? [taxPolicyId] : []),
               product.id,
@@ -2490,9 +2519,10 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
             product.id
           ]
         );
-        if (refundId) {
-          await client.query('DELETE FROM sale_refund_lines WHERE business_id = $1 AND refund_id = $2', [businessA, refundId]);
-          await client.query('DELETE FROM sale_refunds WHERE business_id = $1 AND id = $2', [businessA, refundId]);
+        const refundIds = [...additionalRefundIds, ...(refundId ? [refundId] : [])];
+        if (refundIds.length) {
+          await client.query('DELETE FROM sale_refund_lines WHERE business_id = $1 AND refund_id = ANY($2::text[])', [businessA, refundIds]);
+          await client.query('DELETE FROM sale_refunds WHERE business_id = $1 AND id = ANY($2::text[])', [businessA, refundIds]);
         }
         if (completedHeldSaleId) {
           await client.query(

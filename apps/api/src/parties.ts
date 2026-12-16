@@ -8,8 +8,17 @@ export const createPartySchema = z.object({
   phone: z.string().trim().max(32).optional(),
   email: z.string().trim().email().max(254).optional(),
   address: z.string().trim().max(240).optional(),
-  notes: z.string().trim().max(500).optional()
-}).strict();
+  notes: z.string().trim().max(500).optional(),
+  creditLimitMinor: z.number().int().min(0).max(2_000_000_000).optional()
+}).strict().superRefine((input, context) => {
+  if (input.kind === 'supplier' && input.creditLimitMinor !== undefined) {
+    context.addIssue({
+      code: 'custom',
+      path: ['creditLimitMinor'],
+      message: 'Credit limits can only be set for customers.'
+    });
+  }
+});
 
 export const updatePartySchema = z.object({
   name: z.string().trim().min(2).max(160).optional(),
@@ -17,7 +26,8 @@ export const updatePartySchema = z.object({
   email: z.union([z.literal(''), z.string().trim().email().max(254)]).optional(),
   address: z.string().trim().max(240).optional(),
   notes: z.string().trim().max(500).optional(),
-  active: z.boolean().optional()
+  active: z.boolean().optional(),
+  creditLimitMinor: z.number().int().min(0).max(2_000_000_000).optional()
 }).strict().refine(input => Object.keys(input).length > 0, 'At least one party field must be provided.');
 
 export const supplierProductLinkSchema = z.object({
@@ -57,6 +67,8 @@ export interface PartyRecord extends CreatePartyInput {
   businessId: string;
   active: boolean;
   supplierBalanceMinor?: number;
+  customerBalanceMinor?: number;
+  creditLimitMinor?: number;
   createdAt: string;
   updatedAt: string;
 }

@@ -66,6 +66,8 @@ export type LocalParty = {
   address?: string;
   notes?: string;
   active: boolean;
+  customerBalanceMinor?: number;
+  creditLimitMinor?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -165,6 +167,10 @@ export type LocalSale = {
   submissionKey: string;
   heldSaleId?: string;
   status: 'completed' | 'partially_refunded' | 'refunded';
+  paymentStatus?: 'completed' | 'partial' | 'pending' | 'credit';
+  paidMinor?: number;
+  creditMinor?: number;
+  outstandingMinor?: number;
   currency: 'KES';
   taxPolicy: { name: string; rateBps: number; priceIncludesTax: boolean } | null;
   lines: Array<{
@@ -233,11 +239,12 @@ export type LocalSalePayment = {
   businessId: string;
   branchId: string;
   saleId: string;
-  tender: 'cash';
+  tender: 'cash' | 'mpesa' | 'card' | 'bank' | 'credit';
   amountMinor: number;
-  cashTenderedMinor: number;
-  changeMinor: number;
-  status: 'completed';
+  cashTenderedMinor?: number;
+  changeMinor?: number;
+  allocationMinor: number;
+  status: 'pending' | 'confirmed' | 'failed' | 'cancelled' | 'reversed';
   createdAt: string;
 };
 
@@ -445,6 +452,7 @@ const biasharaOne = {
     email?: string;
     address?: string;
     notes?: string;
+    creditLimitMinor?: number;
   }): Promise<unknown> => ipcRenderer.invoke('parties:create', input),
   updateParty: (id: string, input: {
     name?: string;
@@ -453,7 +461,23 @@ const biasharaOne = {
     address?: string;
     notes?: string;
     active?: boolean;
+    creditLimitMinor?: number;
   }): Promise<{ data: LocalParty }> => ipcRenderer.invoke('parties:update', id, input),
+  repayCustomerAccount: (input: {
+    customerId: string;
+    amountMinor: number;
+    tender: 'cash' | 'bank';
+    reference?: string;
+    idempotencyKey: string;
+  }): Promise<{ data: { customerId: string; balanceAfterMinor: number } }> =>
+    ipcRenderer.invoke('customers:repay', input),
+  promptCustomerPayment: (input: {
+    customerName: string;
+    amountMinor: number;
+    phone?: string;
+    email?: string;
+  }): Promise<{ channel: 'whatsapp' | 'email' }> =>
+    ipcRenderer.invoke('customers:payment-prompt', input),
   listInventory: (): Promise<{ data: LocalInventoryBalance[] }> => ipcRenderer.invoke('inventory:list'),
   listStockMovements: (productId?: string): Promise<{ data: LocalStockMovement[] }> =>
     ipcRenderer.invoke('inventory:movements', productId),
@@ -584,7 +608,8 @@ const biasharaOne = {
     holdId?: string;
     lines: Array<{ productId: string; quantity: number }>;
     customerId?: string;
-    cashTenderedMinor: number;
+    cashTenderedMinor?: number;
+    payments?: Array<{ tender: 'credit'; amountMinor: number }>;
   }): Promise<{ data: LocalCheckoutResult }> => ipcRenderer.invoke('sales:checkout', input),
   refundSale: (saleId: string, input: {
     reason: string;

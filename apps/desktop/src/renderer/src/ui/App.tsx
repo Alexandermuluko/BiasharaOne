@@ -209,6 +209,7 @@ export default function App() {
   const [cart, setCart] = useState<Array<{ productId: string; quantity: number }>>([]);
   const [posSearch, setPosSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [salePaymentMode, setSalePaymentMode] = useState<'cash' | 'credit'>('cash');
   const [cashTendered, setCashTendered] = useState('');
   const [openingFloat, setOpeningFloat] = useState('');
   const [countedCash, setCountedCash] = useState('');
@@ -236,10 +237,18 @@ export default function App() {
   const [partyPhone, setPartyPhone] = useState('');
   const [partyEmail, setPartyEmail] = useState('');
   const [partyAddress, setPartyAddress] = useState('');
+  const [partyCreditLimit, setPartyCreditLimit] = useState('0.00');
   const [partyActive, setPartyActive] = useState(true);
   const [partySearch, setPartySearch] = useState('');
   const [editingParty, setEditingParty] = useState<LocalParty | null>(null);
   const [isSavingParty, setIsSavingParty] = useState(false);
+  const [repaymentCustomer, setRepaymentCustomer] = useState<LocalParty | null>(null);
+  const [repaymentAmount, setRepaymentAmount] = useState('');
+  const [repaymentTender, setRepaymentTender] = useState<'cash' | 'bank'>('cash');
+  const [repaymentReference, setRepaymentReference] = useState('');
+  const [pendingRepayment, setPendingRepayment] = useState<{ fingerprint: string; key: string } | null>(null);
+  const [isSavingRepayment, setIsSavingRepayment] = useState(false);
+  const [isPreparingPaymentPrompt, setIsPreparingPaymentPrompt] = useState(false);
   useEffect(() => {
     if (!productImageFile) {
       setProductImagePreview('');
@@ -272,6 +281,13 @@ export default function App() {
   const selectedAdjustmentProductId = adjustmentProductId || inventoryBalances[0]?.productId || '';
   const activeSuppliers = parties.filter(party => party.kind === 'supplier' && party.active);
   const activeCustomers = parties.filter(party => party.kind === 'customer' && party.active);
+  const selectedCustomer = activeCustomers.find(customer => customer.id === selectedCustomerId);
+  const availableCustomerCreditMinor = selectedCustomer
+    ? Math.max(0, (selectedCustomer.creditLimitMinor ?? 0) - (selectedCustomer.customerBalanceMinor ?? 0))
+    : 0;
+  const completedReceiptCustomer = completedReceipt?.sale.customerId
+    ? parties.find(party => party.id === completedReceipt.sale.customerId && party.kind === 'customer')
+    : undefined;
   const selectedReceivingSupplierId = receivingSupplierId || activeSuppliers[0]?.id || '';
   const selectedReceivingPurchaseOrder = purchaseOrders.find(order =>
     order.id === receivingPurchaseOrderId &&
@@ -781,6 +797,17 @@ export default function App() {
       setMessage('Enter a customer or supplier name.');
       return;
     }
+    const parsedCreditLimitMinor = targetKind === 'customer'
+      ? parseKesToMinorUnits(partyCreditLimit)
+      : null;
+    if (targetKind === 'customer' && (
+      parsedCreditLimitMinor === null ||
+      parsedCreditLimitMinor > 2_000_000_000
+    )) {
+      setMessage('Enter a valid customer credit limit from KES 0.00 to KES 20,000,000.00.');
+      return;
+    }
+    const creditLimitMinor = parsedCreditLimitMinor ?? 0;
     setIsSavingParty(true);
     try {
       if (editingParty) {
@@ -789,7 +816,8 @@ export default function App() {
           phone: partyPhone.trim(),
           email: partyEmail.trim(),
           address: partyAddress.trim(),
-          active: partyActive
+          active: partyActive,
+          ...(targetKind === 'customer' ? { creditLimitMinor } : {})
         });
       } else {
         await window.biasharaOne.createParty({
@@ -797,7 +825,8 @@ export default function App() {
           name: partyName.trim(),
           ...(partyPhone.trim() ? { phone: partyPhone.trim() } : {}),
           ...(partyEmail.trim() ? { email: partyEmail.trim() } : {}),
-          ...(partyAddress.trim() ? { address: partyAddress.trim() } : {})
+          ...(partyAddress.trim() ? { address: partyAddress.trim() } : {}),
+          ...(targetKind === 'customer' ? { creditLimitMinor } : {})
         });
       }
       const savedKind = targetKind;
@@ -807,6 +836,7 @@ export default function App() {
       setPartyPhone('');
       setPartyEmail('');
       setPartyAddress('');
+      setPartyCreditLimit('0.00');
       setPartyActive(true);
       await refresh(currentUser?.role);
       setMessage(`${savedKind === 'customer' ? 'Customer' : 'Supplier'} record ${wasEditing ? 'updated' : 'added'}.`);
@@ -828,6 +858,7 @@ export default function App() {
     setPartyPhone(party.phone ?? '');
     setPartyEmail(party.email ?? '');
     setPartyAddress(party.address ?? '');
+    setPartyCreditLimit(((party.creditLimitMinor ?? 0) / 100).toFixed(2));
     setPartyActive(party.active);
     setMessage(`Editing ${party.kind} record.`);
   }
@@ -838,8 +869,79 @@ export default function App() {
     setPartyPhone('');
     setPartyEmail('');
     setPartyAddress('');
+    setPartyCreditLimit('0.00');
     setPartyActive(true);
     setMessage('');
+  }
+
+  function beginCustomerRepayment(customer: LocalParty) {
+    setRepaymentCustomer(customer);
+    setRepaymentAmount(((customer.customerBalanceMinor ?? 0) / 100).toFixed(2));
+    setRepaymentTender('cash');
+    setRepaymentReference('');
+    setPendingRepayment(null);
+  }
+
+  async function submitCustomerRepayment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const amountMinor = parseKesToMinorUnits(repaymentAmount);
+    const customer = repaymentCustomer;
+    if (!customer || amountMinor === null || amountMinor < 1) {
+      setMessage('Select a customer and enter a repayment amount greater than zero.');
+      return;
+    }
+    if (amountMinor > (customer.customerBalanceMinor ?? 0)) {
+      setMessage('The repayment cannot be greater than the customer’s outstanding balance.');
+      return;
+    }
+    const reference = repaymentReference.trim();
+    const fingerprint = JSON.stringify([customer.id, amountMinor, repaymentTender, reference]);
+    const idempotencyKey = pendingRepayment?.fingerprint === fingerprint
+      ? pendingRepayment.key
+      : crypto.randomUUID();
+    setPendingRepayment({ fingerprint, key: idempotencyKey });
+    setIsSavingRepayment(true);
+    try {
+      const result = await window.biasharaOne.repayCustomerAccount({
+        customerId: customer.id,
+        amountMinor,
+        tender: repaymentTender,
+        ...(reference ? { reference } : {}),
+        idempotencyKey
+      });
+      setRepaymentCustomer(null);
+      setRepaymentAmount('');
+      setRepaymentReference('');
+      setPendingRepayment(null);
+      await refresh(currentUser?.role);
+      setMessage(`Repayment recorded. Customer balance is now ${formatKes(result.data.balanceAfterMinor)}.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The customer repayment could not be recorded.');
+    } finally {
+      setIsSavingRepayment(false);
+    }
+  }
+
+  async function prepareCustomerPaymentPrompt(customer: LocalParty, amountMinor = customer.customerBalanceMinor ?? 0) {
+    if (amountMinor < 1) {
+      setMessage('This customer has no outstanding balance to remind them about.');
+      return;
+    }
+    setIsPreparingPaymentPrompt(true);
+    try {
+      const result = await window.biasharaOne.promptCustomerPayment({
+        customerName: customer.name,
+        amountMinor,
+        ...(customer.phone ? { phone: customer.phone } : {}),
+        ...(customer.email ? { email: customer.email } : {})
+      });
+      const channelName = result.channel === 'whatsapp' ? 'WhatsApp' : 'email';
+      setMessage(`A ${channelName} reminder draft is open for ${customer.name}. Review and send it there.`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The payment reminder could not be prepared.');
+    } finally {
+      setIsPreparingPaymentPrompt(false);
+    }
   }
 
   async function submitInventoryAdjustment(event: FormEvent<HTMLFormElement>) {
@@ -1152,6 +1254,7 @@ export default function App() {
   async function submitCheckout(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const cashTenderedMinor = parseKesToMinorUnits(cashTendered);
+    const onAccount = salePaymentMode === 'credit';
     if (!canCompleteSales) {
       setMessage('Your role cannot complete sales.');
       return;
@@ -1160,20 +1263,38 @@ export default function App() {
       setMessage('Open this branch register before checkout.');
       return;
     }
-    if (!cart.length || !salePreview || cashTenderedMinor === null) {
-      setMessage('Add available products to the sale and enter a valid cash tender amount.');
+    if (!cart.length || !salePreview) {
+      setMessage('Add available products to the sale before checkout.');
       return;
     }
-    if (cashTenderedMinor < salePreview.totalMinor) {
-      setMessage('Cash tendered must cover the sale total.');
+    if (onAccount && !selectedCustomer) {
+      setMessage('Select an active customer before charging a sale to their account.');
       return;
+    }
+    if (onAccount && salePreview.totalMinor > availableCustomerCreditMinor) {
+      setMessage(`This sale exceeds the customer’s available credit of ${formatKes(availableCustomerCreditMinor)}.`);
+      return;
+    }
+    let checkoutPayment: { payments: Array<{ tender: 'credit'; amountMinor: number }> } | { cashTenderedMinor: number };
+    if (onAccount) {
+      checkoutPayment = { payments: [{ tender: 'credit', amountMinor: salePreview.totalMinor }] };
+    } else {
+      if (cashTenderedMinor === null) {
+        setMessage('Enter a valid cash tender amount.');
+        return;
+      }
+      if (cashTenderedMinor < salePreview.totalMinor) {
+        setMessage('Cash tendered must cover the sale total.');
+        return;
+      }
+      checkoutPayment = { cashTenderedMinor };
     }
 
     const submission = {
       lines: cart,
       ...(activeHoldId ? { holdId: activeHoldId } : {}),
       ...(selectedCustomerId ? { customerId: selectedCustomerId } : {}),
-      cashTenderedMinor
+      ...checkoutPayment
     };
     const fingerprint = JSON.stringify(submission);
     const submissionKey = pendingCheckout?.fingerprint === fingerprint
@@ -1187,11 +1308,14 @@ export default function App() {
       setCart([]);
       setSelectedCustomerId('');
       setCashTendered('');
+      setSalePaymentMode('cash');
       setPendingCheckout(null);
       setActiveHoldId('');
       setHoldLabel('');
       await refresh(currentUser?.role);
-      setMessage(`Sale completed. Receipt is ready to print. Change due: ${formatKes(result.data.payment.changeMinor)}.`);
+      setMessage(onAccount
+        ? `On-account sale recorded for ${selectedCustomer?.name ?? 'the customer'}. Receipt is ready to print.`
+        : `Sale completed. Receipt is ready to print. Change due: ${formatKes(result.data.payment.changeMinor ?? 0)}.`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The sale could not be completed.');
     } finally {
@@ -1405,6 +1529,12 @@ export default function App() {
           {completedReceipt && <article className="panel receipt-panel receipt-print-area">
             <div className="receipt-actions no-print">
               <div><p className="panel-eyebrow">SALE COMPLETED</p><h2>Receipt ready</h2></div>
+              {completedReceiptCustomer && (completedReceiptCustomer.customerBalanceMinor ?? 0) > 0 && <button
+                className="secondary-button"
+                type="button"
+                onClick={() => void prepareCustomerPaymentPrompt(completedReceiptCustomer)}
+                disabled={isPreparingPaymentPrompt}
+              >{isPreparingPaymentPrompt ? 'Preparing reminder…' : 'Prompt customer to pay'}</button>}
               <button className="icon-button" type="button" onClick={() => window.print()}><Icon name="receipt" size={16} />Print receipt</button>
             </div>
             <div className="receipt-paper">
@@ -1427,8 +1557,13 @@ export default function App() {
                 <div><span>Subtotal</span><strong>{formatKes(completedReceipt.sale.subtotalMinor)}</strong></div>
                 <div><span>{completedReceipt.sale.taxPolicy ? 'Tax' : 'Tax (not configured)'}</span><strong>{formatKes(completedReceipt.sale.taxMinor)}</strong></div>
                 <div className="receipt-grand-total"><span>Total</span><strong>{formatKes(completedReceipt.sale.totalMinor)}</strong></div>
-                <div><span>Cash received</span><strong>{formatKes(completedReceipt.payment.cashTenderedMinor)}</strong></div>
-                <div><span>Change</span><strong>{formatKes(completedReceipt.payment.changeMinor)}</strong></div>
+                {completedReceipt.payment.tender === 'credit'
+                  ? <div><span>Charged to customer account</span><strong>{formatKes(completedReceipt.payment.amountMinor)}</strong></div>
+                  : <>
+                    <div><span>Cash received</span><strong>{formatKes(completedReceipt.payment.cashTenderedMinor ?? 0)}</strong></div>
+                    <div><span>Change</span><strong>{formatKes(completedReceipt.payment.changeMinor ?? 0)}</strong></div>
+                  </>}
+                {completedReceiptCustomer && <div><span>Customer account balance</span><strong>{formatKes(completedReceiptCustomer.customerBalanceMinor ?? 0)}</strong></div>}
               </div>
               {!completedReceipt.sale.taxPolicy && <p className="receipt-tax-note">No tax policy configured; catalogue prices are treated as final.</p>}
               <footer className="receipt-footer">Thank you for shopping with us.</footer>
@@ -1530,6 +1665,21 @@ export default function App() {
                     {activeCustomers.map(customer => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
                   </select>
                 </label>}
+                {selectedCustomer && <>
+                  <p className="field-help">Outstanding: {formatKes(selectedCustomer.customerBalanceMinor ?? 0)} · Available credit: {formatKes(availableCustomerCreditMinor)}</p>
+                  {(selectedCustomer.customerBalanceMinor ?? 0) > 0 && <button
+                    className="quiet-button"
+                    type="button"
+                    onClick={() => void prepareCustomerPaymentPrompt(selectedCustomer)}
+                    disabled={isPreparingPaymentPrompt}
+                  >{isPreparingPaymentPrompt ? 'Preparing reminder…' : 'Prompt customer to pay'}</button>}
+                </>}
+                {activeCustomers.length > 0 && <label className="pos-customer-select">Payment method
+                  <select value={salePaymentMode} onChange={event => setSalePaymentMode(event.target.value as 'cash' | 'credit')}>
+                    <option value="cash">Cash</option>
+                    <option value="credit" disabled={!selectedCustomerId}>Charge to customer account</option>
+                  </select>
+                </label>}
                 {activeHoldId
                   ? <div className="held-checkout-context"><span>Recalled held bill</span><strong>{holdLabel || activeHoldId.slice(0, 8).toUpperCase()}</strong></div>
                   : <label className="hold-label-field">Hold label <span className="optional-label">OPTIONAL</span>
@@ -1540,17 +1690,33 @@ export default function App() {
                   <div><span>Tax</span><strong>{formatKes(salePreview?.taxMinor ?? 0)}</strong></div>
                   <div className="sale-grand-total"><span>Total due</span><strong>{formatKes(salePreview?.totalMinor ?? 0)}</strong></div>
                 </div>
-                <label className="tender-field">Cash received <span className="currency-hint">KES</span>
-                  <input type="text" inputMode="decimal" value={cashTendered} onChange={event => setCashTendered(event.target.value)} placeholder="0.00" required />
-                </label>
-                <div className="change-row"><span>Change due</span><strong>{formatKes(Math.max(0, (parseKesToMinorUnits(cashTendered) ?? 0) - (salePreview?.totalMinor ?? 0)))}</strong></div>
+                {salePaymentMode === 'cash' ? <>
+                  <label className="tender-field">Cash received <span className="currency-hint">KES</span>
+                    <input type="text" inputMode="decimal" value={cashTendered} onChange={event => setCashTendered(event.target.value)} placeholder="0.00" required />
+                  </label>
+                  <div className="change-row"><span>Change due</span><strong>{formatKes(Math.max(0, (parseKesToMinorUnits(cashTendered) ?? 0) - (salePreview?.totalMinor ?? 0)))}</strong></div>
+                </> : <div className="pos-tax-note">
+                  <span>Charge to customer account</span>
+                  <small>{selectedCustomer
+                    ? `This sale will add ${formatKes(salePreview?.totalMinor ?? 0)} to ${selectedCustomer.name}’s balance.`
+                    : 'Select a customer to charge this sale to their account.'}</small>
+                </div>}
                 <button className="checkout-button" type="submit" disabled={
                   !apiOnline || !canCompleteSales || !registerShift || !salePreview ||
-                  parseKesToMinorUnits(cashTendered) === null ||
-                  (parseKesToMinorUnits(cashTendered) ?? 0) < (salePreview?.totalMinor ?? 0) ||
+                  (salePaymentMode === 'cash' && (
+                    parseKesToMinorUnits(cashTendered) === null ||
+                    (parseKesToMinorUnits(cashTendered) ?? 0) < (salePreview?.totalMinor ?? 0)
+                  )) ||
+                  (salePaymentMode === 'credit' && (
+                    !selectedCustomer || (salePreview?.totalMinor ?? 0) > availableCustomerCreditMinor
+                  )) ||
                   isCheckingOut
                 }>
-                  <Icon name="cash" size={17} />{isCheckingOut ? 'Completing sale…' : activeHoldId ? 'Complete held sale' : 'Complete cash sale'}
+                  <Icon name={salePaymentMode === 'cash' ? 'cash' : 'receipt'} size={17} />{isCheckingOut
+                    ? 'Completing sale…'
+                    : salePaymentMode === 'credit'
+                      ? 'Complete on-account sale'
+                      : activeHoldId ? 'Complete held sale' : 'Complete cash sale'}
                 </button>
                 <button className="secondary-button hold-sale-button" type="button" onClick={() => void holdCurrentSale()} disabled={
                   !apiOnline || !canCompleteSales || !cart.length || !!activeHoldId || isHoldingSale || isCheckingOut
@@ -1759,6 +1925,12 @@ export default function App() {
               <label>Phone <span className="optional-label">OPTIONAL</span><input value={partyPhone} onChange={event => setPartyPhone(event.target.value)} placeholder="e.g. +254 700 000 000" maxLength={32} /></label>
               <label>Email <span className="optional-label">OPTIONAL</span><input type="email" value={partyEmail} onChange={event => setPartyEmail(event.target.value)} placeholder="name@example.com" maxLength={254} /></label>
               <label>Address <span className="optional-label">OPTIONAL</span><input value={partyAddress} onChange={event => setPartyAddress(event.target.value)} placeholder="Business address" maxLength={240} /></label>
+              {(editingParty?.kind ?? selectedPartyKind) === 'customer' && <>
+                <label>Customer credit limit <span className="currency-hint">KES</span>
+                  <input type="text" inputMode="decimal" value={partyCreditLimit} onChange={event => setPartyCreditLimit(event.target.value)} placeholder="0.00" required />
+                </label>
+                <small className="field-help">Set to 0.00 to disable account sales. Existing debt can still be repaid.</small>
+              </>}
               {editingParty && <label className="tax-inclusive-choice party-active-choice"><input type="checkbox" checked={partyActive} onChange={event => setPartyActive(event.target.checked)} /><span><strong>Active record</strong><small>Inactive contacts are preserved but cannot be selected for new sales or receiving.</small></span></label>}
               <button className="primary-button" type="submit" disabled={!apiOnline || isSavingParty}>
                 <Icon name={editingParty ? 'settings' : 'plus'} size={17} />{isSavingParty ? 'Saving record…' : editingParty ? 'Save changes' : `Save ${selectedPartyKind}`}
@@ -1778,14 +1950,24 @@ export default function App() {
             </div>}
             {filteredParties.length > 0 ? <div className="table-wrap">
               <table className="product-table party-table">
-                <thead><tr><th>NAME</th><th>TYPE</th><th>CONTACT</th><th>STATUS</th>{editablePartyKinds.length > 0 && <th>ACTION</th>}</tr></thead>
+                <thead><tr><th>NAME</th><th>TYPE</th><th>CONTACT</th><th>ACCOUNT</th><th>STATUS</th><th>ACTION</th></tr></thead>
                 <tbody>{filteredParties.map(party => <tr key={party.id}>
                   <td><strong>{party.name}</strong>{party.address && <small className="party-address">{party.address}</small>}</td>
                   <td><span className="product-status active"><span />{party.kind === 'customer' ? 'Customer' : 'Supplier'}</span></td>
                   <td className="price-cell">{party.phone || party.email || 'No contact details'}</td>
+                  <td>{party.kind === 'customer' ? <>
+                    <strong>{formatKes(party.customerBalanceMinor ?? 0)} owed</strong>
+                    <small className="party-address">Credit limit {formatKes(party.creditLimitMinor ?? 0)}</small>
+                  </> : '—'}</td>
                   <td><span className={party.active ? 'product-status active' : 'product-status inactive'}><span />{party.active ? 'Active' : 'Archived'}</span></td>
-                  {editablePartyKinds.includes(party.kind) && <td><button className="party-edit-button" type="button" onClick={() => beginPartyEdit(party)}>Edit</button></td>}
-                  {!editablePartyKinds.includes(party.kind) && editablePartyKinds.length > 0 && <td><span className="party-readonly-label">Read-only</span></td>}
+                  <td><div className="party-actions">
+                    {editablePartyKinds.includes(party.kind) && <button className="party-edit-button" type="button" onClick={() => beginPartyEdit(party)}>Edit</button>}
+                    {party.kind === 'customer' && (party.customerBalanceMinor ?? 0) > 0 && <>
+                      {editablePartyKinds.includes('customer') && <button className="party-edit-button" type="button" onClick={() => beginCustomerRepayment(party)}>Record repayment</button>}
+                      <button className="party-edit-button" type="button" disabled={isPreparingPaymentPrompt} onClick={() => void prepareCustomerPaymentPrompt(party)}>{isPreparingPaymentPrompt ? 'Preparing…' : 'Prompt to pay'}</button>
+                    </>}
+                    {!editablePartyKinds.includes(party.kind) && (party.kind !== 'customer' || (party.customerBalanceMinor ?? 0) === 0) && <span className="party-readonly-label">Read-only</span>}
+                  </div></td>
                 </tr>)}</tbody>
               </table>
             </div> : parties.length > 0 ? <div className="empty-state compact-empty">
@@ -1797,6 +1979,27 @@ export default function App() {
               <strong>No business contacts yet</strong>
               <p>Add your first customer or supplier to build the directory.</p>
             </div>}
+            {repaymentCustomer && <form className="product-form" onSubmit={submitCustomerRepayment}>
+              <div className="panel-heading">
+                <div><p className="panel-eyebrow">CUSTOMER ACCOUNT</p><h2>Record repayment</h2><p className="panel-description">{repaymentCustomer.name} owes {formatKes(repaymentCustomer.customerBalanceMinor ?? 0)}.</p></div>
+              </div>
+              <label>Amount received <span className="currency-hint">KES</span>
+                <input type="text" inputMode="decimal" value={repaymentAmount} onChange={event => setRepaymentAmount(event.target.value)} placeholder="0.00" required />
+              </label>
+              <label>Received by
+                <select value={repaymentTender} onChange={event => setRepaymentTender(event.target.value as 'cash' | 'bank')}>
+                  <option value="cash">Cash</option>
+                  <option value="bank">Bank transfer</option>
+                </select>
+              </label>
+              <label>Reference <span className="optional-label">OPTIONAL</span>
+                <input value={repaymentReference} onChange={event => setRepaymentReference(event.target.value)} placeholder="Receipt or bank reference" maxLength={160} />
+              </label>
+              <button className="primary-button" type="submit" disabled={!apiOnline || isSavingRepayment}>
+                <Icon name="cash" size={17} />{isSavingRepayment ? 'Saving repayment…' : 'Save repayment'}
+              </button>
+              <button className="secondary-button cancel-party-edit" type="button" onClick={() => setRepaymentCustomer(null)} disabled={isSavingRepayment}>Cancel</button>
+            </form>}
           </article>
         </section>}
 

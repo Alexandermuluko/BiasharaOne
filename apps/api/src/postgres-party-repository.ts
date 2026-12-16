@@ -24,6 +24,8 @@ interface PartyRow extends QueryResultRow {
   notes: string | null;
   active: boolean;
   supplier_balance_minor?: string | null;
+  customer_balance_minor?: string | null;
+  credit_limit_minor?: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -60,6 +62,14 @@ function toPartyRecord(row: PartyRow): PartyRecord {
       throw new Error('The supplier balance exceeds the supported integer minor-unit range.');
     }
     record.supplierBalanceMinor = balanceMinor;
+  } else {
+    const balanceMinor = Number(row.customer_balance_minor ?? 0);
+    const creditLimitMinor = Number(row.credit_limit_minor ?? 0);
+    if (!Number.isSafeInteger(balanceMinor) || !Number.isSafeInteger(creditLimitMinor)) {
+      throw new Error('The customer account exceeds the supported integer minor-unit range.');
+    }
+    record.customerBalanceMinor = balanceMinor;
+    record.creditLimitMinor = creditLimitMinor;
   }
   return record;
 }
@@ -91,14 +101,22 @@ export class PostgresPartyRepository implements PartyRepository {
     return this.withTransaction(async client => {
       const result = await client.query<PartyRow>(`
         SELECT party.id, party.business_id, party.kind, party.name, party.phone, party.email,
-               party.address, party.notes, party.active, party.created_at, party.updated_at,
+               party.address, party.notes, party.active, party.credit_limit_minor::text,
+               party.created_at, party.updated_at,
                COALESCE((
                  SELECT sum(payable.credit_minor - payable.debit_minor)::text
                  FROM ${this.schema}.supplier_payables payable
                  WHERE payable.business_id = party.business_id
                    AND payable.branch_id = $3
                    AND payable.supplier_id = party.id
-               ), '0') AS supplier_balance_minor
+               ), '0') AS supplier_balance_minor,
+               COALESCE((
+                 SELECT balance.balance_minor::text
+                 FROM ${this.schema}.customer_account_balances balance
+                 WHERE balance.business_id = party.business_id
+                   AND balance.branch_id = $3
+                   AND balance.customer_id = party.id
+               ), '0') AS customer_balance_minor
         FROM ${this.schema}.parties party
         WHERE party.business_id = $1 AND ($2::text IS NULL OR party.kind = $2)
         ORDER BY party.created_at DESC, party.id
@@ -133,14 +151,22 @@ export class PostgresPartyRepository implements PartyRepository {
       );
       const result = await client.query<PartyRow>(`
         SELECT party.id, party.business_id, party.kind, party.name, party.phone, party.email,
-               party.address, party.notes, party.active, party.created_at, party.updated_at,
+               party.address, party.notes, party.active, party.credit_limit_minor::text,
+               party.created_at, party.updated_at,
                COALESCE((
                  SELECT sum(payable.credit_minor - payable.debit_minor)::text
                  FROM ${this.schema}.supplier_payables payable
                  WHERE payable.business_id = party.business_id
                    AND payable.branch_id = $5
                    AND payable.supplier_id = party.id
-               ), '0') AS supplier_balance_minor
+               ), '0') AS supplier_balance_minor,
+               COALESCE((
+                 SELECT balance.balance_minor::text
+                 FROM ${this.schema}.customer_account_balances balance
+                 WHERE balance.business_id = party.business_id
+                   AND balance.branch_id = $5
+                   AND balance.customer_id = party.id
+               ), '0') AS customer_balance_minor
         ${filters}
         ORDER BY party.name, party.id
         LIMIT $6 OFFSET $7
@@ -267,12 +293,16 @@ export class PostgresPartyRepository implements PartyRepository {
     this.assertBusiness(businessId);
     return this.withTransaction(async client => {
       const result = await client.query<PartyRow>(`
-        INSERT INTO ${this.schema}.parties (id, business_id, kind, name, phone, email, address, notes)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING id, business_id, kind, name, phone, email, address, notes, active, created_at, updated_at
+        INSERT INTO ${this.schema}.parties (
+          id, business_id, kind, name, phone, email, address, notes, credit_limit_minor
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING id, business_id, kind, name, phone, email, address, notes, active,
+                  credit_limit_minor::text, created_at, updated_at
       `, [
         randomUUID(), businessId, input.kind, input.name, input.phone ?? null,
-        input.email ?? null, input.address ?? null, input.notes ?? null
+        input.email ?? null, input.address ?? null, input.notes ?? null,
+        input.creditLimitMinor ?? 0
       ]);
       const row = result.rows[0];
       if (!row) throw new Error('PostgreSQL did not return the saved party.');
@@ -285,21 +315,41 @@ export class PostgresPartyRepository implements PartyRepository {
     this.assertBusiness(businessId);
     const assignments: string[] = [];
     const values: unknown[] = [businessId, id];
-    const fields: Array<keyof UpdatePartyInput> = ['name', 'phone', 'email', 'address', 'notes', 'active'];
-    for (const field of fields) {
+    const fields: Array<[keyof UpdatePartyInput, string]> = [
+      ['name', 'name'],
+      ['phone', 'phone'],
+      ['email', 'email'],
+      ['address', 'address'],
+      ['notes', 'notes'],
+      ['active', 'active'],
+      ['creditLimitMinor', 'credit_limit_minor']
+    ];
+    for (const [field, column] of fields) {
       const value = input[field];
       if (value === undefined) continue;
       values.push(value);
-      assignments.push(`${field} = $${values.length}`);
+      assignments.push(`${column} = $${values.length}`);
     }
     if (assignments.length === 0) throw new Error('At least one party field must be provided.');
     assignments.push('updated_at = now()');
     return this.withTransaction(async client => {
+      if (input.creditLimitMinor !== undefined) {
+        const existing = await client.query<{ kind: PartyRecord['kind'] }>(`
+          SELECT kind FROM ${this.schema}.parties
+          WHERE business_id = $1 AND id = $2
+          FOR UPDATE
+        `, [businessId, id]);
+        if (!existing.rows[0]) return null;
+        if (existing.rows[0].kind !== 'customer') {
+          throw new Error('Credit limits can only be set for customers.');
+        }
+      }
       const result = await client.query<PartyRow>(`
         UPDATE ${this.schema}.parties
         SET ${assignments.join(', ')}
         WHERE business_id = $1 AND id = $2
-        RETURNING id, business_id, kind, name, phone, email, address, notes, active, created_at, updated_at
+        RETURNING id, business_id, kind, name, phone, email, address, notes, active,
+                  credit_limit_minor::text, created_at, updated_at
       `, values);
       const row = result.rows[0];
       if (!row) return null;
@@ -330,14 +380,22 @@ export class PostgresPartyRepository implements PartyRepository {
   ): Promise<PartyRow | null> {
     const result = await client.query<PartyRow>(`
       SELECT party.id, party.business_id, party.kind, party.name, party.phone, party.email,
-             party.address, party.notes, party.active, party.created_at, party.updated_at,
+             party.address, party.notes, party.active, party.credit_limit_minor::text,
+             party.created_at, party.updated_at,
              COALESCE((
                SELECT sum(payable.credit_minor - payable.debit_minor)::text
                FROM ${this.schema}.supplier_payables payable
                WHERE payable.business_id = party.business_id
                  AND payable.branch_id = $3
                  AND payable.supplier_id = party.id
-             ), '0') AS supplier_balance_minor
+             ), '0') AS supplier_balance_minor,
+             COALESCE((
+               SELECT balance.balance_minor::text
+               FROM ${this.schema}.customer_account_balances balance
+               WHERE balance.business_id = party.business_id
+                 AND balance.branch_id = $3
+                 AND balance.customer_id = party.id
+             ), '0') AS customer_balance_minor
       FROM ${this.schema}.parties party
       WHERE party.business_id = $1 AND party.id = $2
     `, [businessId, id, this.branchId]);

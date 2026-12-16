@@ -27,6 +27,12 @@ npm run dev
 
 PostgreSQL is mandatory. The API refuses to start when the runtime role, schema, migration ledger or required migration checksums are not valid.
 
+## Supplier orders and customer accounts
+
+Create a supplier order from **Purchase orders**, approve it, then record the delivery through **Receive**. Stock is increased only for quantities that are received and committed.
+
+Customers can be given a credit limit in **Customers & suppliers**. At POS, select the customer and choose **Charge to customer account** to record the sale as debt. The customer directory shows the branch balance and limit; record repayments there as cash or bank transfers. Payment reminders open a prefilled WhatsApp or email draft for review—the app does not send messages automatically.
+
 ## Registration cannot reach the API
 
 If desktop registration reports that it cannot reach the API, check the API terminal: the API must finish its PostgreSQL startup checks before Electron can register an account. Configure non-empty `POSTGRES_MIGRATION_URL` and `POSTGRES_RUNTIME_URL` values in the project-root `.env` for the intended local BiasharaOne database and its restricted roles. Then run:

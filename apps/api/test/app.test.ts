@@ -1574,7 +1574,7 @@ describe('BiasharaOne API foundation', () => {
   it('creates and lists customer and supplier records separately', async () => {
     await request(app).post('/api/v1/parties')
       .set('Authorization', 'Bearer test-session')
-      .send({ kind: 'customer', name: 'Amina Traders', phone: '+254700000000' })
+      .send({ kind: 'customer', name: 'Amina Traders', phone: '+254700000000', creditLimitMinor: 50000 })
       .expect(201);
     await request(app).post('/api/v1/parties')
       .set('Authorization', 'Bearer test-session')
@@ -1585,7 +1585,7 @@ describe('BiasharaOne API foundation', () => {
       .set('Authorization', 'Bearer test-session')
       .expect(200);
     expect(customers.body.data).toHaveLength(1);
-    expect(customers.body.data[0].kind).toBe('customer');
+    expect(customers.body.data[0]).toMatchObject({ kind: 'customer', creditLimitMinor: 50000 });
 
     const suppliers = await request(app).get('/api/v1/parties?kind=supplier')
       .set('Authorization', 'Bearer test-session')
@@ -1602,7 +1602,7 @@ describe('BiasharaOne API foundation', () => {
 
     const updated = await request(app).put(`/api/v1/parties/${created.body.data.id}`)
       .set('Authorization', 'Bearer test-session')
-      .send({ name: 'Updated party', phone: '', email: '', active: false })
+      .send({ name: 'Updated party', phone: '', email: '', active: false, creditLimitMinor: 75000 })
       .expect(200);
     expect(updated.body.data).toMatchObject({
       id: created.body.data.id,
@@ -1610,7 +1610,8 @@ describe('BiasharaOne API foundation', () => {
       name: 'Updated party',
       phone: '',
       email: '',
-      active: false
+      active: false,
+      creditLimitMinor: 75000
     });
 
     await request(app).put(`/api/v1/parties/${created.body.data.id}`)
@@ -1627,6 +1628,10 @@ describe('BiasharaOne API foundation', () => {
     await request(app).post('/api/v1/parties')
       .set('Authorization', 'Bearer test-session')
       .send({ kind: 'employee', name: 'A' })
+      .expect(400);
+    await request(app).post('/api/v1/parties')
+      .set('Authorization', 'Bearer test-session')
+      .send({ kind: 'supplier', name: 'Invalid supplier credit', creditLimitMinor: 10000 })
       .expect(400);
     await request(app).get('/api/v1/parties?kind=employee')
       .set('Authorization', 'Bearer test-session')
