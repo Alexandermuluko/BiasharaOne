@@ -284,6 +284,7 @@ export default function App() {
   }
   const selectedPartyKind = editablePartyKinds.includes(partyKind) ? partyKind : editablePartyKinds[0] ?? 'customer';
   const selectedAdjustmentProductId = adjustmentProductId || inventoryBalances[0]?.productId || '';
+  const selectedAdjustmentBalance = inventoryBalances.find(balance => balance.productId === selectedAdjustmentProductId);
   const activeSuppliers = parties.filter(party => party.kind === 'supplier' && party.active);
   const activeCustomers = parties.filter(party => party.kind === 'customer' && party.active);
   const selectedCustomer = activeCustomers.find(customer => customer.id === selectedCustomerId);
@@ -732,16 +733,6 @@ export default function App() {
     setMessage('');
   }
 
-  function editInventoryProduct(productId: string) {
-    if (!canManageCatalogue) return;
-    const product = products.find(item => item.id === productId);
-    if (!product) {
-      setMessage('This product is not available in the catalogue. Refresh inventory and try again.');
-      return;
-    }
-    startEditingProduct(product);
-  }
-
   function cancelProductEdit() {
     setEditingProduct(null);
     setName('');
@@ -962,13 +953,18 @@ export default function App() {
 
   async function submitInventoryAdjustment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const quantityDelta = Number(adjustmentQuantity);
-    if (!selectedAdjustmentProductId || !Number.isSafeInteger(quantityDelta) || quantityDelta === 0 || !adjustmentReason.trim()) {
-      setMessage('Select a product, enter a non-zero whole quantity, and provide a reason.');
+    const newQuantity = Number(adjustmentQuantity);
+    if (!adjustmentQuantity.trim() || !selectedAdjustmentProductId || !selectedAdjustmentBalance || !Number.isSafeInteger(newQuantity) || newQuantity < 0 || !adjustmentReason.trim()) {
+      setMessage('Select a product, enter a whole-number quantity of zero or more, and provide a reason.');
       return;
     }
     if (!canAdjustInventory) {
       setMessage('Your role can view stock but cannot adjust it.');
+      return;
+    }
+    const quantityDelta = newQuantity - selectedAdjustmentBalance.onHand;
+    if (quantityDelta === 0) {
+      setMessage('The new quantity matches the current stock. Enter a different quantity to record an adjustment.');
       return;
     }
 
@@ -995,6 +991,18 @@ export default function App() {
     } finally {
       setIsAdjustingStock(false);
     }
+  }
+
+  function selectInventoryProductForAdjustment(productId: string) {
+    if (!canAdjustInventory) return;
+    const balance = inventoryBalances.find(item => item.productId === productId);
+    if (!balance) {
+      setMessage('This product is not available in the current inventory. Refresh and try again.');
+      return;
+    }
+    setAdjustmentProductId(productId);
+    setAdjustmentQuantity(String(balance.onHand));
+    setMessage('');
   }
 
   async function submitReceiving(event: FormEvent<HTMLFormElement>) {
@@ -2028,15 +2036,15 @@ export default function App() {
               </div>
               {canAdjustInventory ? <form onSubmit={submitInventoryAdjustment} className="product-form">
                 <label>Product
-                  <select value={selectedAdjustmentProductId} onChange={event => setAdjustmentProductId(event.target.value)} required>
+                  <select value={selectedAdjustmentProductId} onChange={event => selectInventoryProductForAdjustment(event.target.value)} required>
                     {inventoryBalances.length === 0 && <option value="">No active products available</option>}
                     {inventoryBalances.map(balance => <option key={balance.productId} value={balance.productId}>{balance.name}{balance.sku ? ` · ${balance.sku}` : ''}</option>)}
                   </select>
                 </label>
-                <label>Quantity change<small className="optional-label">WHOLE UNITS</small>
-                  <input type="number" step="1" value={adjustmentQuantity} onChange={event => setAdjustmentQuantity(event.target.value)} placeholder="e.g. 12 or -2" required />
+                <label>New quantity<small className="optional-label">WHOLE UNITS</small>
+                  <input id="inventory-adjustment-quantity" type="number" min="0" step="1" value={adjustmentQuantity} onChange={event => setAdjustmentQuantity(event.target.value)} placeholder="Enter the counted quantity" required />
                 </label>
-                <small className="field-help">Use a positive number to add stock or a negative number to record a loss or correction.</small>
+                <small className="field-help">{selectedAdjustmentBalance ? `Current on hand: ${selectedAdjustmentBalance.onHand.toLocaleString('en-KE')}. The difference will be recorded as a stock adjustment.` : 'Enter the corrected total quantity on hand.'}</small>
                 <label className="textarea-label">Reason<textarea value={adjustmentReason} onChange={event => setAdjustmentReason(event.target.value)} placeholder="e.g. Opening count or damaged goods" maxLength={240} rows={3} required /></label>
                 <button className="primary-button" type="submit" disabled={!apiOnline || isAdjustingStock || inventoryBalances.length === 0}>
                   <Icon name="plus" size={17} />{isAdjustingStock ? 'Recording adjustment…' : 'Record adjustment'}
@@ -2047,14 +2055,17 @@ export default function App() {
 
             <article className="panel catalogue-panel">
               <div className="catalogue-heading">
-                <div><p className="panel-eyebrow">CURRENT BRANCH</p><h2>Stock balances <span className="item-count">{inventoryBalances.length}</span></h2></div>
+                <div><p className="panel-eyebrow">CURRENT BRANCH</p><h2>Stock balances <span className="item-count">{inventoryBalances.length}</span></h2>{canAdjustInventory && <p className="panel-description">Select a product to edit its on-hand quantity.</p>}</div>
                 <button type="button" className="quiet-button" onClick={() => void refresh(currentUser.role)} disabled={isRefreshing}><Icon name="refresh" size={15} />Refresh</button>
               </div>
               {inventoryBalances.length > 0 ? <div className="table-wrap">
                 <table className="product-table inventory-table">
                   <thead><tr><th>PRODUCT</th><th>SKU</th><th>ON HAND</th></tr></thead>
-                  <tbody>{inventoryBalances.map(balance => <tr key={balance.productId}>
-                    <td>{canManageCatalogue ? <button type="button" className="inventory-product-edit" onClick={() => editInventoryProduct(balance.productId)} aria-label={`Edit ${balance.name}`}>
+                  <tbody>{inventoryBalances.map(balance => <tr key={balance.productId} className={adjustmentProductId === balance.productId ? 'inventory-product-selected' : undefined}>
+                    <td>{canAdjustInventory ? <button type="button" className="inventory-stock-select" onClick={() => {
+                      selectInventoryProductForAdjustment(balance.productId);
+                      document.getElementById('inventory-adjustment-quantity')?.focus();
+                    }} aria-label={`Edit stock quantity for ${balance.name}`}>
                       <span className="product-cell"><span className="product-avatar"><Icon name="box" size={17} /></span><span className="product-name-wrap"><strong>{balance.name}</strong><small>{balance.currency} {(balance.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small></span></span>
                     </button> : <div className="product-cell"><span className="product-avatar"><Icon name="box" size={17} /></span><span className="product-name-wrap"><strong>{balance.name}</strong><small>{balance.currency} {(balance.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small></span></div>}</td>
                     <td>{balance.sku || '—'}</td>

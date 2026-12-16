@@ -282,9 +282,10 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .inventory-table th:nth-child(2), .inventory-table td:nth-child(2) { text-align: left; }
 .inventory-table td:nth-child(2), .inventory-table td:nth-child(3) { color: #64746a; font-size: 10px; }
 .inventory-table .stock-quantity { text-align: right; }
-.inventory-product-edit { display: block; width: 100%; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
-.inventory-product-edit:hover .product-name-wrap strong { color: #315b43; text-decoration: underline; }
-.inventory-product-edit:focus-visible { outline: 2px solid #78aa89; outline-offset: 2px; border-radius: 4px; }
+.inventory-stock-select { display: block; width: 100%; padding: 0; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.inventory-stock-select:hover .product-name-wrap strong { color: #315b43; text-decoration: underline; }
+.inventory-stock-select:focus-visible { outline: 2px solid #78aa89; outline-offset: 2px; border-radius: 4px; }
+.inventory-table tr.inventory-product-selected td { background: #f5f9f5; }
 .movement-table { min-width: 700px; }
 .movement-table th:nth-child(2), .movement-table td:nth-child(2), .movement-table th:nth-child(4), .movement-table td:nth-child(4) { text-align: left; }
 .movement-table td { padding: 0 8px; }
