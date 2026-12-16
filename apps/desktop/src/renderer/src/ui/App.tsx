@@ -258,6 +258,11 @@ export default function App() {
     setProductImagePreview(previewUrl);
     return () => URL.revokeObjectURL(previewUrl);
   }, [productImageFile]);
+  useEffect(() => {
+    if (activeSection === 'products' && editingProduct) {
+      document.getElementById('new-product')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [activeSection, editingProduct]);
   const canManageCatalogue = currentUser?.role === 'owner' ||
     currentUser?.role === 'branch_manager' ||
     currentUser?.role === 'inventory_officer';
@@ -716,6 +721,8 @@ export default function App() {
   }
 
   function startEditingProduct(product: Product) {
+    if (!canManageCatalogue) return;
+    setActiveSection('products');
     setEditingProduct(product);
     setName(product.name);
     setSku(product.sku ?? '');
@@ -723,7 +730,16 @@ export default function App() {
     setProductImageFile(null);
     setRemoveCurrentProductImage(false);
     setMessage('');
-    document.getElementById('new-product')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function editInventoryProduct(productId: string) {
+    if (!canManageCatalogue) return;
+    const product = products.find(item => item.id === productId);
+    if (!product) {
+      setMessage('This product is not available in the catalogue. Refresh inventory and try again.');
+      return;
+    }
+    startEditingProduct(product);
   }
 
   function cancelProductEdit() {
@@ -2038,7 +2054,9 @@ export default function App() {
                 <table className="product-table inventory-table">
                   <thead><tr><th>PRODUCT</th><th>SKU</th><th>ON HAND</th></tr></thead>
                   <tbody>{inventoryBalances.map(balance => <tr key={balance.productId}>
-                    <td><div className="product-cell"><span className="product-avatar"><Icon name="box" size={17} /></span><span className="product-name-wrap"><strong>{balance.name}</strong><small>{balance.currency} {(balance.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small></span></div></td>
+                    <td>{canManageCatalogue ? <button type="button" className="inventory-product-edit" onClick={() => editInventoryProduct(balance.productId)} aria-label={`Edit ${balance.name}`}>
+                      <span className="product-cell"><span className="product-avatar"><Icon name="box" size={17} /></span><span className="product-name-wrap"><strong>{balance.name}</strong><small>{balance.currency} {(balance.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small></span></span>
+                    </button> : <div className="product-cell"><span className="product-avatar"><Icon name="box" size={17} /></span><span className="product-name-wrap"><strong>{balance.name}</strong><small>{balance.currency} {(balance.priceMinor / 100).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</small></span></div>}</td>
                     <td>{balance.sku || '—'}</td>
                     <td className="stock-quantity"><span className={balance.onHand > 0 ? 'product-status active' : 'product-status inactive'}><span />{balance.onHand.toLocaleString('en-KE')}</span></td>
                   </tr>)}</tbody>
