@@ -2045,7 +2045,19 @@ export default function App() {
                   <input id="inventory-adjustment-quantity" type="number" min="0" step="1" value={adjustmentQuantity} onChange={event => setAdjustmentQuantity(event.target.value)} placeholder="Enter the counted quantity" required />
                 </label>
                 <small className="field-help">{selectedAdjustmentBalance ? `Current on hand: ${selectedAdjustmentBalance.onHand.toLocaleString('en-KE')}. The difference will be recorded as a stock adjustment.` : 'Enter the corrected total quantity on hand.'}</small>
-                <label className="textarea-label">Reason<textarea value={adjustmentReason} onChange={event => setAdjustmentReason(event.target.value)} placeholder="e.g. Opening count or damaged goods" maxLength={240} rows={3} required /></label>
+                <label>Reason suggestions<small className="optional-label">OPTIONAL</small>
+                  <select value="" onChange={event => {
+                    if (event.target.value) setAdjustmentReason(event.target.value);
+                  }}>
+                    <option value="">Choose a suggestion or type below</option>
+                    <option value="Physical stock count correction">Physical stock count correction</option>
+                    <option value="Damaged or expired stock">Damaged or expired stock</option>
+                    <option value="Stock lost or stolen">Stock lost or stolen</option>
+                    <option value="Opening stock entry">Opening stock entry</option>
+                    <option value="Inventory data entry correction">Inventory data entry correction</option>
+                  </select>
+                </label>
+                <label className="textarea-label">Reason<textarea value={adjustmentReason} onChange={event => setAdjustmentReason(event.target.value)} placeholder="Choose a suggestion above or type your own reason" maxLength={240} rows={3} required /></label>
                 <button className="primary-button" type="submit" disabled={!apiOnline || isAdjustingStock || inventoryBalances.length === 0}>
                   <Icon name="plus" size={17} />{isAdjustingStock ? 'Recording adjustment…' : 'Record adjustment'}
                 </button>
