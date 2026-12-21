@@ -12,6 +12,8 @@ import { loadLocalPostgresEnvironment } from '../database/local-postgres-environ
 import { createPostgresPool } from '../database/postgres.js';
 import { verifyPostgresMigrations } from '../database/migrate.js';
 import { verifyPostgresRuntimeReadiness } from '../database/readiness.js';
+import { configureRuntimeApplicationAccess } from '../database/runtime-grants.js';
+import { leastPrivilegePgRestoreArguments, validateRestoreAuthorization, validateRestoreTargetIdentity } from '../database/restore-safety.js';
 
 const migrationDirectory = fileURLToPath(new URL('../../migrations/', import.meta.url));
 
@@ -314,14 +316,18 @@ async function assertEmptyRestoreTarget(
     database: string;
     role: string;
     is_superuser: boolean;
-    has_schema: boolean;
+    database_owned: boolean;
+    schema_owned: boolean;
+    schema_usage: boolean;
     schema_can_create: boolean;
     object_count: string;
   }>(`
     SELECT current_database() AS database,
            current_user AS role,
            role.rolsuper AS is_superuser,
-           EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1) AS has_schema,
+           pg_get_userbyid(database_record.datdba) = current_user AS database_owned,
+           pg_get_userbyid(schema_record.nspowner) = current_user AS schema_owned,
+           has_schema_privilege(current_user, $1, 'USAGE') AS schema_usage,
            has_schema_privilege(current_user, $1, 'CREATE') AS schema_can_create,
            (
              SELECT count(*)::text
@@ -331,21 +337,28 @@ async function assertEmptyRestoreTarget(
                AND object.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
            ) AS object_count
     FROM pg_roles role
+    CROSS JOIN pg_database database_record
+    CROSS JOIN pg_namespace schema_record
     WHERE role.rolname = current_user
+      AND database_record.datname = current_database()
+      AND schema_record.nspname = $1
   `, [schemaName]);
   const identity = result.rows[0];
   if (!identity || identity.database !== target.database) {
     throw new Error('The restore connection did not reach the configured target database.');
   }
-  if (!identity.is_superuser) {
-    throw new Error('POSTGRES_RESTORE_URL must use a separate local PostgreSQL administrator role for restoring and repairing ownership.');
-  }
-  if (!identity.has_schema || !identity.schema_can_create) {
+  if (!identity.schema_usage || !identity.schema_can_create) {
     throw new Error(`The restore target must contain an empty "${schemaName}" schema that the restore role can create objects in.`);
   }
-  if (Number(identity.object_count) !== 0) {
-    throw new Error('Restore refused: the target database contains objects. Choose a separate, pre-created empty database; existing data is never overwritten.');
-  }
+  validateRestoreTargetIdentity({
+    database: identity.database,
+    role: identity.role,
+    isSuperuser: identity.is_superuser,
+    databaseOwned: identity.database_owned,
+    schemaOwned: identity.schema_owned,
+    schemaCanCreate: identity.schema_can_create,
+    objectCount: Number(identity.object_count)
+  });
   return { restoreRole: identity.role };
 }
 
@@ -385,14 +398,15 @@ async function restoreLocalDatabase(archivePath: string): Promise<void> {
   const schemaName = postgresPoolOptions().searchPath;
   const passphrase = await promptForPassphrase('Backup passphrase (not saved): ');
   const manifest = await verifyEncryptedBackupArchive(archivePath, passphrase);
-  if (restoreConnection.database === manifest.sourceDatabase) {
-    throw new Error('Restore refused: the target database name matches the backup source. Choose a different, empty database.');
-  }
+  validateRestoreAuthorization(
+    restoreConnection.database,
+    manifest.sourceDatabase,
+    process.env.POSTGRES_RESTORE_AUTHORIZED_DATABASE
+  );
 
   const targetPool = createPool(restoreConnection);
-  let restoreRole: string;
   try {
-    ({ restoreRole } = await assertEmptyRestoreTarget(targetPool, restoreConnection, schemaName));
+    await assertEmptyRestoreTarget(targetPool, restoreConnection, schemaName);
   } finally {
     await targetPool.end();
   }
@@ -410,17 +424,10 @@ async function restoreLocalDatabase(archivePath: string): Promise<void> {
       throw new Error('The backup archive changed while it was being restored.');
     }
 
-    const targetDatabaseArgument = `--dbname=${restoreConnection.database}`;
-    const child = spawn(pgRestore, [
-      '--no-password',
-      '--clean',
-      '--if-exists',
-      '--exit-on-error',
-      '--no-owner',
-      '--single-transaction',
-      targetDatabaseArgument,
+    const child = spawn(pgRestore, leastPrivilegePgRestoreArguments(
+      restoreConnection.database,
       dumpPath
-    ], {
+    ), {
       env: pgRestoreToolConfig.environment,
       windowsHide: true,
       stdio: ['ignore', 'ignore', 'pipe']
@@ -436,25 +443,14 @@ async function restoreLocalDatabase(archivePath: string): Promise<void> {
   }
 
   const restorePool = createPool(restoreConnection);
-  try {
-    await restorePool.query(
-      `REASSIGN OWNED BY ${quoteIdentifier(restoreRole)} TO ${quoteIdentifier(migrationConnection.user)}`
-    );
-  } finally {
-    await restorePool.end();
-  }
 
   const migratedTarget = connectionForTarget(migrationConnection, restoreConnection);
   const migrationPool = createPool(migratedTarget);
-  try {
-    await verifyPostgresMigrations(migrationPool, migrationDirectory);
-  } finally {
-    await migrationPool.end();
-  }
-
   const runtimeTarget = connectionForTarget(runtimeConnection, restoreConnection);
   const runtimePool = createPool(runtimeTarget);
   try {
+    await configureRuntimeApplicationAccess(restorePool, migrationPool, runtimePool, schemaName);
+    await verifyPostgresMigrations(migrationPool, migrationDirectory);
     await verifyPostgresRuntimeReadiness(runtimePool, {
       expectedDatabase: restoreConnection.database,
       migrationDirectory,
@@ -463,6 +459,8 @@ async function restoreLocalDatabase(archivePath: string): Promise<void> {
     await assertInventoryReconciles(runtimePool, schemaName);
   } finally {
     await runtimePool.end();
+    await migrationPool.end();
+    await restorePool.end();
   }
 
   console.log(`Restore completed and verified in database "${restoreConnection.database}".`);

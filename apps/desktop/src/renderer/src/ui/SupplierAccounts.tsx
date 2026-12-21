@@ -7,13 +7,47 @@ import type {
   LocalSupplierPurchase,
   LocalSupplierStatement
 } from '../../../preload/index.js';
+import { useWorkspaceDraft, WorkspaceDraftStatus } from './use-workspace-draft.js';
 
 type Props = {
+  draftKey: string;
   suppliers: LocalParty[];
   products: LocalProduct[];
   apiOnline: boolean;
   canManage: boolean;
   canApprove: boolean;
+};
+type SupplierAccountsDraft = {
+  selectedSupplierId: string;
+  search: string;
+  page: number;
+  purchasePage: number;
+  statementPage: number;
+  amount: string;
+  method: LocalSupplierPayableSettlement['method'];
+  sourceDocumentId: string;
+  supplierSku: string;
+  linkProductId: string;
+  pendingPayment: { fingerprint: string; key: string } | null;
+  reversingId: string;
+  reversalReason: string;
+  pendingReversal: { fingerprint: string; key: string } | null;
+};
+const emptySupplierAccountsDraft: SupplierAccountsDraft = {
+  selectedSupplierId: '',
+  search: '',
+  page: 1,
+  purchasePage: 1,
+  statementPage: 1,
+  amount: '',
+  method: 'bank',
+  sourceDocumentId: '',
+  supplierSku: '',
+  linkProductId: '',
+  pendingPayment: null,
+  reversingId: '',
+  reversalReason: '',
+  pendingReversal: null
 };
 
 function formatKes(minorUnits: number): string {
@@ -28,7 +62,7 @@ function parseMinorUnits(value: string): number | null {
   return Number.isSafeInteger(amount) ? amount : null;
 }
 
-export default function SupplierAccounts({ suppliers, products, apiOnline, canManage, canApprove }: Props) {
+export default function SupplierAccounts({ draftKey, suppliers, products, apiOnline, canManage, canApprove }: Props) {
   const [records, setRecords] = useState<LocalParty[]>(suppliers);
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [search, setSearch] = useState('');
@@ -54,6 +88,53 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
   const [reversalReason, setReversalReason] = useState('');
   const [pendingReversal, setPendingReversal] = useState<{ fingerprint: string; key: string } | null>(null);
   const detailsRequest = useRef(0);
+  const draft = useWorkspaceDraft<SupplierAccountsDraft>(draftKey, emptySupplierAccountsDraft, apiOnline);
+  const [hydratedDraft, setHydratedDraft] = useState('');
+  const loadKey = `${draftKey}:${draft.loadVersion}`;
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft === loadKey) return;
+    setSelectedSupplierId(draft.value.selectedSupplierId);
+    setSearch(draft.value.search);
+    setPage(draft.value.page);
+    setPurchasePage(draft.value.purchasePage);
+    setStatementPage(draft.value.statementPage);
+    setAmount(draft.value.amount);
+    setMethod(draft.value.method);
+    setSourceDocumentId(draft.value.sourceDocumentId);
+    setSupplierSku(draft.value.supplierSku);
+    setLinkProductId(draft.value.linkProductId);
+    setPendingPayment(draft.value.pendingPayment);
+    setReversingId(draft.value.reversingId);
+    setReversalReason(draft.value.reversalReason);
+    setPendingReversal(draft.value.pendingReversal);
+    setHydratedDraft(loadKey);
+  }, [draft.ready, draft.value, hydratedDraft, loadKey]);
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft !== loadKey) return;
+    draft.setValue(current => ({
+      ...current,
+      selectedSupplierId,
+      search,
+      page,
+      purchasePage,
+      statementPage,
+      amount,
+      method,
+      sourceDocumentId,
+      supplierSku,
+      linkProductId,
+      pendingPayment,
+      reversingId,
+      reversalReason,
+      pendingReversal
+    }));
+  }, [
+    amount, draft.ready, draft.setValue, hydratedDraft, linkProductId, loadKey, method,
+    page, pendingPayment, pendingReversal, purchasePage, reversalReason, reversingId,
+    search, selectedSupplierId, sourceDocumentId, statementPage, supplierSku
+  ]);
 
   async function loadSuppliers(nextPage = page, filter = search) {
     setLoading(true);
@@ -133,10 +214,23 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
     const idempotencyKey = pendingPayment?.fingerprint === fingerprint
       ? pendingPayment.key
       : crypto.randomUUID();
-    setPendingPayment({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingPayment(pending);
     setSaving(true);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        selectedSupplierId,
+        amount,
+        method,
+        sourceDocumentId,
+        pendingPayment: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Supplier payment was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.settleSupplierPayable({
         supplierId: selectedSupplierId,
         ...(sourceDocumentId ? { sourceDocumentId } : {}),
@@ -146,7 +240,14 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
       });
       setAmount('');
       setPendingPayment(null);
-      setMessage('Supplier payment recorded.');
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        amount: '',
+        pendingPayment: null
+      });
+      setMessage(clearedDraft
+        ? 'Supplier payment recorded.'
+        : 'Supplier payment recorded, but its saved draft could not be cleared.');
       await loadSupplierDetails(selectedSupplierId);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Supplier payment could not be recorded.');
@@ -164,10 +265,21 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
     const idempotencyKey = pendingReversal?.fingerprint === fingerprint
       ? pendingReversal.key
       : crypto.randomUUID();
-    setPendingReversal({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingReversal(pending);
     setReversingId(settlement.id);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        reversingId: settlement.id,
+        reversalReason,
+        pendingReversal: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Supplier-payment reversal was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.reverseSupplierPayableSettlement(settlement.id, {
         reason: reversalReason.trim(),
         idempotencyKey
@@ -175,7 +287,15 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
       setReversalReason('');
       setReversingId('');
       setPendingReversal(null);
-      setMessage('A compensating supplier-payment reversal was recorded.');
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        reversingId: '',
+        reversalReason: '',
+        pendingReversal: null
+      });
+      setMessage(clearedDraft
+        ? 'A compensating supplier-payment reversal was recorded.'
+        : 'A compensating supplier-payment reversal was recorded, but its saved draft could not be cleared.');
       await loadSupplierDetails(selectedSupplierId);
     } catch (error) {
       setReversingId('');
@@ -223,6 +343,13 @@ export default function SupplierAccounts({ suppliers, products, apiOnline, canMa
   const outstanding = Math.max(0, statement?.balanceMinor ?? 0);
 
   return <section className="workspace-grid supplier-accounts-grid">
+    <WorkspaceDraftStatus
+      status={draft.status}
+      lastSavedAt={draft.lastSavedAt}
+      error={draft.error}
+      onRetry={() => void draft.retry()}
+      onReload={() => void draft.reload()}
+    />
     <article className="panel product-panel">
       <div className="panel-heading">
         <div><p className="panel-eyebrow">SUPPLIER LEDGER</p><h2>Supplier accounts</h2><p className="panel-description">Search suppliers, review purchases and reconcile settlements.</p></div>

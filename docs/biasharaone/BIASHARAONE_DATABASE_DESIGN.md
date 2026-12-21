@@ -270,3 +270,4 @@ Final indexes require real query and cardinality analysis.
 ## 6. Migration and ownership rules
 
 Before migration, inventory every direct collection access and every native model. Preserve old backups and old identifiers during backfills. Provision new databases only through control-plane state machines. Remove or invalidate secrets during deprovisioning and export.
+> **2026-12-18 reconciliation:** PostgreSQL is now the active Local and Cloud target/runtime architecture. MongoDB references below describe historical source behavior or migration planning, not a current dual-database runtime.

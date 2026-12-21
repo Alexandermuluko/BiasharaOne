@@ -40,3 +40,4 @@
 - Perform a backup and restore to a separate database, then repeat the same reconciliation checks. A backup is not accepted until restore has succeeded.
 
 No production data has been read or changed as part of this review.
+> **2026-12-18 reconciliation:** This historical review must not be read as evidence that MongoDB is the active runtime. PostgreSQL-only status is recorded in `POSTGRESQL_ONLY_MIGRATION_STATUS.md`; current runtime, migration and security claims require the latest source and test evidence.

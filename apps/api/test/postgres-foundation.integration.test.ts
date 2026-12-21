@@ -316,8 +316,8 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     if (!admin || !app) throw new Error('PostgreSQL test pools were not initialized.');
 
     const verified = await verifyPostgresMigrations(admin, migrationDirectory);
-    expect(verified.migrationCount).toBe(28);
-    expect(verified.appliedCount).toBe(28);
+    expect(verified.migrationCount).toBe(31);
+    expect(verified.appliedCount).toBe(31);
 
     const readiness = await verifyPostgresRuntimeReadiness(
       app,
@@ -329,7 +329,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     );
     expect(readiness.database).toBe('biashara_test');
     expect(readiness.role).toBe('biashara_test_app');
-    expect(readiness.migrationCount).toBe(28);
+    expect(readiness.migrationCount).toBe(31);
 
     const uninitializedSchema = `biasharaone_missing_${randomUUID().replaceAll('-', '')}`;
     await expect(verifyPostgresRuntimeReadiness(
@@ -635,7 +635,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       ORDER BY c.relname
     `, [testSchema]);
 
-    expect(result.rows).toHaveLength(67);
+    expect(result.rows).toHaveLength(68);
     for (const table of result.rows) {
       expect(table.rls_enabled, `${table.table_name} RLS enabled`).toBe(true);
       expect(table.rls_forced, `${table.table_name} RLS forced`).toBe(true);
@@ -1988,6 +1988,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     const sales = new PostgresSalesRepository(app, authenticatedUserA, branchA1, testSchema);
     const product = await products.create(businessA, {
       name: `POS snapshot ${randomUUID().slice(0, 6)}`,
+      categoryName: 'Staples',
       priceMinor: 12500,
       currency: 'KES'
     });
@@ -2043,6 +2044,36 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     let rollbackTriggerCreated = false;
     const rollbackFunction = `"${testSchema}".fail_pos_stock_movement`;
     try {
+      const workspaceDraftKey = `autosave.test-${randomUUID()}`;
+      const firstDraft = await request(api).put(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).send({
+          expectedRevision: 0,
+          payload: { cart: [{ productId: product.id, quantity: 1 }] }
+        }).expect(201);
+      expect(firstDraft.body.data).toMatchObject({ revision: 1 });
+      expect((await request(api).get(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).expect(200)).body.data.payload)
+        .toEqual({ cart: [{ productId: product.id, quantity: 1 }] });
+      const revisedDraft = await request(api).put(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).send({
+          expectedRevision: 1,
+          payload: { cart: [{ productId: product.id, quantity: 2 }] }
+        }).expect(200);
+      expect(revisedDraft.body.data.revision).toBe(2);
+      const staleDraft = await request(api).put(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).send({
+          expectedRevision: 1,
+          payload: { cart: [] }
+        }).expect(409);
+      expect(staleDraft.body.error.code).toBe('WORKSPACE_DRAFT_CONFLICT');
+      await request(api).get(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).set('X-Branch-Id', branchB1).expect(403);
+      await request(api).get(`/api/v1/workspace-drafts/${workspaceDraftKey}`).expect(401);
+      await request(api).delete(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).send({ expectedRevision: 2 }).expect(204);
+      await request(api).get(`/api/v1/workspace-drafts/${workspaceDraftKey}`)
+        .set(auth).expect(200).expect(response => expect(response.body.data).toBeNull());
+
       const taxPolicyResponse = await request(api).put('/api/v1/tax/policy').set(auth).send({
         name: 'POS integration tax',
         rateBps: 800,
@@ -2153,7 +2184,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       expect(taxClass).toMatchObject({ name: 'POS standard', rateBps: 1600 });
 
       const splitSubmission = `pos-split-${randomUUID()}`;
-      const splitCheckout = await sales.checkout({
+      const splitCommand: Parameters<typeof sales.checkout>[0] = {
         submissionKey: splitSubmission,
         lines: [{
           productId: product.id,
@@ -2163,16 +2194,21 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         }],
         saleDiscount: { type: 'percentage', basisPoints: 100 },
         payments: [
-          { tender: 'cash', amountMinor: 5000, cashTenderedMinor: 5000, idempotencyKey: `cash-${randomUUID()}` },
-          { tender: 'mpesa', amountMinor: 6500, provider: 'mpesa', providerReference: `MPESA-${randomUUID()}`, idempotencyKey: `mpesa-${randomUUID()}` }
+          { tender: 'cash', amountMinor: 5000, cashTenderedMinor: 5000, idempotencyKey: `cash-${splitSubmission}` },
+          { tender: 'mpesa', amountMinor: 6500, provider: 'mpesa', providerReference: `MPESA-${randomUUID()}`, idempotencyKey: `mpesa-${splitSubmission}` }
         ],
         businessId: businessA,
         branchId: branchA1,
         actorId: userA
-      });
+      };
+      const splitCheckout = await sales.checkout(splitCommand);
       advancedSaleIds.push(splitCheckout.sale.id);
       expect(splitCheckout.sale.paymentStatus).toBe('partial');
       expect(splitCheckout.payments).toHaveLength(2);
+      const splitRetry = await sales.checkout(splitCommand);
+      expect(splitRetry.sale.id).toBe(splitCheckout.sale.id);
+      expect(splitRetry.payments?.map(payment => payment.id).sort())
+        .toEqual(splitCheckout.payments?.map(payment => payment.id).sort());
       const mpesaPayment = splitCheckout.payments?.find(payment => payment.tender === 'mpesa');
       expect(mpesaPayment?.status).toBe('pending');
 
@@ -2288,6 +2324,14 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         pendingPaymentMinor: 0,
         outstandingCustomerMinor: 0
       });
+      const auditLogs = await sales.listAuditLogs?.(
+        businessA,
+        branchA1,
+        new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        100
+      );
+      expect(auditLogs?.length).toBeGreaterThan(0);
 
       const idempotentReplay = await request(api).post('/api/v1/sales')
         .set(auth).send(checkoutBody).expect(201);
@@ -2298,7 +2342,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       }).expect(409);
       await request(api).post('/api/v1/sales').set(auth).send({
         submissionKey: `pos-insufficient-${randomUUID()}`,
-        lines: [{ productId: product.id, quantity: 2 }],
+        lines: [{ productId: product.id, quantity: 3 }],
         cashTenderedMinor: 30000
       }).expect(409);
 
@@ -2337,6 +2381,10 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       const summaryBeforeRefund = await sales.getFinancialSummary(
         businessA, branchA1, reportPeriodStart, reportPeriodEnd
       );
+      expect(summaryBeforeRefund.grossSalesMinor)
+        .toBe(summaryBeforeRefund.totalSalesMinor + summaryBeforeRefund.discountsMinor);
+      expect(summaryBeforeRefund.netSalesMinor)
+        .toBe(summaryBeforeRefund.totalSalesMinor - summaryBeforeRefund.refundsMinor);
       const refundResponse = await request(api).post(`/api/v1/sales/${saleId}/refunds`)
         .set(auth).send(refundBody).expect(201);
       refundId = refundResponse.body.data.refund.id as string;
@@ -2367,6 +2415,63 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
         confirmedSalesMinor: summaryAfterRefund.confirmedSalesMinor,
         refundsMinor: summaryAfterRefund.refundsMinor
       });
+      const analyticsFrom = new Date(Date.UTC(new Date().getUTCFullYear() - 2, 0, 1)).toISOString();
+      const analyticsTo = new Date(Date.UTC(new Date().getUTCFullYear() + 2, 0, 1)).toISOString();
+      const analyticsResponse = await request(api).get('/api/v1/reports/analytics')
+        .set(auth)
+        .query({
+          from: analyticsFrom,
+          to: analyticsTo,
+          granularity: 'day',
+          search: product.name,
+          category: 'Staples'
+        })
+        .expect(200);
+      expect(analyticsResponse.body.data.products).toContainEqual(expect.objectContaining({
+        productId: product.id,
+        categoryName: 'Staples',
+        quantitySold: 4,
+        quantityReturned: 2,
+        netQuantity: 2,
+        grossSalesMinor: 54920,
+        discountsMinor: 620,
+        refundsMinor: 27000,
+        netSalesMinor: 27300,
+        averageSellingPriceMinor: 13575,
+        grossMarginMinor: null,
+        performance: 'high'
+      }));
+      expect(analyticsResponse.body.data.categories).toContainEqual(expect.objectContaining({
+        categoryName: 'Staples',
+        quantitySold: 4,
+        quantityReturned: 2,
+        discountsMinor: 620,
+        netSalesMinor: 27300
+      }));
+      expect(analyticsResponse.body.data.trends).toHaveLength(1);
+      expect(analyticsResponse.body.data.trends[0]).toMatchObject({
+        transactionCount: 3,
+        quantitySold: 4,
+        quantityReturned: 2,
+        grossSalesMinor: 54920,
+        discountsMinor: 620,
+        refundsMinor: 27000,
+        netSalesMinor: 27300,
+        cashCollectedMinor: 32000,
+        mpesaCollectedMinor: 5500
+      });
+      expect(analyticsResponse.body.data.comparison.growthPercent).toBeNull();
+      await request(api).get('/api/v1/reports/analytics')
+        .set(auth)
+        .set('X-Branch-Id', branchB1)
+        .query({ from: analyticsFrom, to: analyticsTo })
+        .expect(403);
+      const emptyAnalytics = await sales.getSalesAnalytics(
+        businessA, branchA1, '2001-01-01T00:00:00.000Z', '2001-01-02T00:00:00.000Z', 'day'
+      );
+      expect(emptyAnalytics.trends).toHaveLength(0);
+      expect(emptyAnalytics.comparison.growthPercent).toBeNull();
+      expect(emptyAnalytics.products.find(item => item.productId === product.id)?.performance).toBe('no_sales');
 
       const recallHoldResponse = await request(api).post('/api/v1/sales/holds')
         .set(auth)
@@ -2555,6 +2660,51 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
           await client.query('DELETE FROM held_sale_lines WHERE business_id = $1 AND held_sale_id = ANY($2::text[])', [businessA, heldIds]);
           await client.query('DELETE FROM held_sales WHERE business_id = $1 AND id = ANY($2::text[])', [businessA, heldIds]);
         }
+        if (shiftId) {
+          await client.query(
+            `DELETE FROM sale_refund_lines
+             WHERE business_id = $1 AND refund_id IN (
+               SELECT id FROM sale_refunds WHERE business_id = $1 AND register_shift_id = $2
+             )`,
+            [businessA, shiftId]
+          );
+          await client.query(
+            'DELETE FROM sale_refunds WHERE business_id = $1 AND register_shift_id = $2',
+            [businessA, shiftId]
+          );
+          await client.query(
+            `DELETE FROM payment_events
+             WHERE business_id = $1 AND sale_id IN (
+               SELECT id FROM sales WHERE business_id = $1 AND register_shift_id = $2
+             )`,
+            [businessA, shiftId]
+          );
+          await client.query(
+            `DELETE FROM payment_reversals
+             WHERE business_id = $1 AND sale_id IN (
+               SELECT id FROM sales WHERE business_id = $1 AND register_shift_id = $2
+             )`,
+            [businessA, shiftId]
+          );
+          await client.query(
+            `DELETE FROM sale_lines
+             WHERE business_id = $1 AND sale_id IN (
+               SELECT id FROM sales WHERE business_id = $1 AND register_shift_id = $2
+             )`,
+            [businessA, shiftId]
+          );
+          await client.query(
+            `DELETE FROM sale_payments
+             WHERE business_id = $1 AND sale_id IN (
+               SELECT id FROM sales WHERE business_id = $1 AND register_shift_id = $2
+             )`,
+            [businessA, shiftId]
+          );
+          await client.query(
+            'DELETE FROM sales WHERE business_id = $1 AND register_shift_id = $2',
+            [businessA, shiftId]
+          );
+        }
         await client.query(
           'DELETE FROM stock_movements WHERE business_id = $1 AND branch_id = $2 AND product_id = $3',
           [businessA, branchA1, product.id]
@@ -2647,6 +2797,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-invalid-unit-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 0.001, unitOfMeasure: 'broken-unit', unitCostMinor: 100 }]
     })).rejects.toMatchObject({ name: 'InventoryUnitConversionError' });
 
@@ -2656,8 +2807,53 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-unit-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 2.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
     });
+    const retryKey = `po-unit-retry-${randomUUID()}`;
+    const firstRetry = await inventory.createPurchaseOrder({
+      businessId: businessA,
+      branchId: branchA1,
+      actorId: userA,
+      supplierId: supplier.id,
+      currency: 'KES',
+      idempotencyKey: retryKey,
+      lines: [{ productId: product.id, quantity: 2.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
+    });
+    const duplicateRetry = await inventory.createPurchaseOrder({
+      businessId: businessA,
+      branchId: branchA1,
+      actorId: userA,
+      supplierId: supplier.id,
+      currency: 'KES',
+      idempotencyKey: retryKey,
+      lines: [{ productId: product.id, quantity: 2.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
+    });
+    expect(duplicateRetry.id).toBe(firstRetry.id);
+    const concurrentRetryKey = `po-concurrent-retry-${randomUUID()}`;
+    const concurrentRetryCommand = {
+      businessId: businessA,
+      branchId: branchA1,
+      actorId: userA,
+      supplierId: supplier.id,
+      currency: 'KES',
+      idempotencyKey: concurrentRetryKey,
+      lines: [{ productId: product.id, quantity: 2.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
+    };
+    const concurrentRetries = await Promise.all([
+      inventory.createPurchaseOrder(concurrentRetryCommand),
+      inventory.createPurchaseOrder(concurrentRetryCommand)
+    ]);
+    expect(concurrentRetries[0].id).toBe(concurrentRetries[1].id);
+    await expect(inventory.createPurchaseOrder({
+      businessId: businessA,
+      branchId: branchA1,
+      actorId: userA,
+      supplierId: supplier.id,
+      currency: 'KES',
+      idempotencyKey: retryKey,
+      lines: [{ productId: product.id, quantity: 3.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
+    })).rejects.toMatchObject({ name: 'IdempotencyConflictError' });
     expect(order).toMatchObject({
       status: 'draft',
       totalCostMinor: 2_500,
@@ -2754,7 +2950,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
     await expect(inventory.listSupplierPurchaseHistory?.(
       businessA, branchA1, supplier.id, { page: 1, pageSize: 10 }
     )).resolves.toMatchObject({
-      total: 4,
+      total: 6,
       data: expect.arrayContaining([
         expect.objectContaining({ documentType: 'purchase_order', id: order.id }),
         expect.objectContaining({ documentType: 'receiving', id: firstDelivery.receiving.id })
@@ -2881,6 +3077,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-cancel-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 1, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
     });
     await expect(inventory.cancelPurchaseOrder({
@@ -2958,6 +3155,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-concurrent-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 1, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
     });
     await inventory.approvePurchaseOrder({
@@ -2994,6 +3192,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-rollback-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 0.5, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
     });
     await inventory.approvePurchaseOrder({
@@ -3062,6 +3261,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       actorId: userA,
       supplierId: supplier.id,
       currency: 'KES',
+      idempotencyKey: `po-over-${randomUUID()}`,
       lines: [{ productId: product.id, quantity: 1, unitOfMeasure: 'carton', unitCostMinor: 1_000 }]
     });
     await inventory.approvePurchaseOrder({
@@ -3110,7 +3310,7 @@ integrationDescribe('PostgreSQL 18 foundation integration', () => {
       .resolves.toEqual(expect.arrayContaining([
         expect.objectContaining({ id: overReceiptOrder.id, status: 'received' })
       ]));
-    const orderIds = [order.id, cancelledOrder.id, concurrentOrder.id, rollbackOrder.id, overReceiptOrder.id];
+    const orderIds = [order.id, firstRetry.id, concurrentRetries[0].id, cancelledOrder.id, concurrentOrder.id, rollbackOrder.id, overReceiptOrder.id];
     const countIds = [count.id, openCount.id];
     await withAuthenticatedPostgresBusinessTransaction(admin, authenticatedUserA, branchA1, async client => {
       const receivingIds = await client.query<{ id: string }>(`
@@ -4702,6 +4902,7 @@ async function grantRestrictedAppAccess(admin: Pool, schemaName: string): Promis
       }
     }
     await client.query(`GRANT DELETE ON TABLE "${schemaName}".product_images TO biashara_test_app`);
+    await client.query(`GRANT DELETE ON TABLE "${schemaName}".workspace_drafts TO biashara_test_app`);
     await client.query(`REVOKE ALL ON TABLE "${schemaName}"."_biasharaone_schema_migrations" FROM biashara_test_app`);
     await client.query(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "${schemaName}" TO biashara_test_app`);
     await client.query(`

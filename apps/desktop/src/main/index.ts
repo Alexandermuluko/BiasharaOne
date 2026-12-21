@@ -64,8 +64,8 @@ function getBearerToken(event: IpcMainInvokeEvent): string | null {
   return apiToken;
 }
 
-function getBranchHeaders(): Record<string, string> {
-  return activeBranchId ? { 'X-Branch-Id': activeBranchId } : {};
+function getBranchHeaders(branchId = activeBranchId): Record<string, string> {
+  return branchId ? { 'X-Branch-Id': branchId } : {};
 }
 
 function validateStringFields(input: unknown, requiredFields: string[], optionalFields: string[] = []): Record<string, unknown> {
@@ -110,6 +110,7 @@ async function requestApi(
     signal: AbortSignal.timeout(12000)
   });
   if (!response.ok) throw await getApiError(response, fallback);
+  if (response.status === 204) return null;
   return response.json();
 }
 
@@ -264,6 +265,20 @@ ipcMain.handle('identity:invitation-branches:list', (event) =>
   requestApi(event, '/api/v1/invitations/branches', 'GET', undefined, 'Unable to load invitation branches.')
 );
 
+ipcMain.handle('admin:branches:list', event =>
+  requestApi(event, '/api/v1/admin/branches', 'GET', undefined, 'Unable to load branches.'));
+
+ipcMain.handle('admin:branches:create', (event, input: unknown) =>
+  requestApi(event, '/api/v1/admin/branches', 'POST', input, 'Unable to create the branch.'));
+
+ipcMain.handle('admin:branches:update', (event, branchId: unknown, input: unknown) => {
+  if (typeof branchId !== 'string' || branchId.trim().length === 0) throw new Error('Select a valid branch.');
+  return requestApi(event, `/api/v1/admin/branches/${encodeURIComponent(branchId)}`, 'PUT', input, 'Unable to update the branch.');
+});
+
+ipcMain.handle('admin:members:list', event =>
+  requestApi(event, '/api/v1/admin/members', 'GET', undefined, 'Unable to load members.'));
+
 ipcMain.handle('identity:invitations:list', (event) =>
   requestApi(event, '/api/v1/invitations', 'GET', undefined, 'Unable to load invitations.')
 );
@@ -390,6 +405,9 @@ ipcMain.handle('products:create', async (event, input: unknown) => {
   if (typeof product.name !== 'string' || typeof product.priceMinor !== 'number' || !Number.isSafeInteger(product.priceMinor)) {
     throw new Error('Enter a product name and a valid price.');
   }
+  if (product.categoryName !== undefined && typeof product.categoryName !== 'string') {
+    throw new Error('Enter a valid product category.');
+  }
   const response = await fetch(`${API_BASE_URL}/api/v1/products`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...getBranchHeaders() },
@@ -411,6 +429,9 @@ ipcMain.handle('products:update', async (event, productId: unknown, input: unkno
   if (product.name !== undefined && typeof product.name !== 'string') throw new Error('Enter a valid product name.');
   if (product.sku !== undefined && product.sku !== null && typeof product.sku !== 'string') {
     throw new Error('Enter a valid product SKU.');
+  }
+  if (product.categoryName !== undefined && product.categoryName !== null && typeof product.categoryName !== 'string') {
+    throw new Error('Enter a valid product category.');
   }
   if (product.priceMinor !== undefined && (typeof product.priceMinor !== 'number' || !Number.isSafeInteger(product.priceMinor))) {
     throw new Error('Enter a valid product price.');
@@ -722,6 +743,100 @@ ipcMain.handle('inventory:adjust', async (event, input: unknown) => {
   return response.json();
 });
 
+ipcMain.handle('inventory:low-stock:list', async (event) =>
+  requestApi(event, '/api/v1/inventory/low-stock', 'GET', undefined, 'Unable to load low-stock products.'));
+
+ipcMain.handle('inventory:low-stock:set', async (event, productId: unknown, input: unknown) => {
+  if (typeof productId !== 'string' || productId.trim().length === 0) throw new Error('Select a valid product.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid low-stock threshold.');
+  const threshold = (input as Record<string, unknown>).threshold;
+  if (threshold !== null && (typeof threshold !== 'number' || !Number.isSafeInteger(threshold) || threshold < 0)) {
+    throw new Error('Threshold must be a non-negative whole quantity or null.');
+  }
+  return requestApi(
+    event,
+    `/api/v1/inventory/${encodeURIComponent(productId)}/low-stock-threshold`,
+    'PUT',
+    { threshold },
+    'Unable to set the low-stock threshold.'
+  );
+});
+
+ipcMain.handle('inventory:counts:list', async (event) =>
+  requestApi(event, '/api/v1/inventory/counts', 'GET', undefined, 'Unable to load inventory counts.'));
+
+ipcMain.handle('inventory:counts:start', async (event, input: unknown) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid inventory-count request.');
+  const request = input as Record<string, unknown>;
+  if (typeof request.idempotencyKey !== 'string' || request.idempotencyKey.length < 8) {
+    throw new Error('A valid inventory-count request key is required.');
+  }
+  return requestApi(
+    event,
+    '/api/v1/inventory/counts',
+    'POST',
+    { idempotencyKey: request.idempotencyKey },
+    'Unable to start the inventory count.'
+  );
+});
+
+ipcMain.handle('inventory:counts:line', async (event, countId: unknown, productId: unknown, input: unknown) => {
+  if (typeof countId !== 'string' || typeof productId !== 'string') throw new Error('Select a valid count and product.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid count quantity.');
+  const countedOnHand = (input as Record<string, unknown>).countedOnHand;
+  if (typeof countedOnHand !== 'number' || !Number.isSafeInteger(countedOnHand) || countedOnHand < 0) {
+    throw new Error('Enter a non-negative whole counted quantity.');
+  }
+  return requestApi(
+    event,
+    `/api/v1/inventory/counts/${encodeURIComponent(countId)}/lines/${encodeURIComponent(productId)}`,
+    'PUT',
+    { countedOnHand },
+    'Unable to save the counted quantity.'
+  );
+});
+
+for (const action of ['submit', 'approve', 'reconcile', 'cancel', 'reverse'] as const) {
+  ipcMain.handle(`inventory:counts:${action}`, async (event, countId: unknown) => {
+    if (typeof countId !== 'string' || countId.trim().length === 0) throw new Error('Select a valid inventory count.');
+    return requestApi(
+      event,
+      `/api/v1/inventory/counts/${encodeURIComponent(countId)}/${action}`,
+      'POST',
+      {},
+      `Unable to ${action} the inventory count.`
+    );
+  });
+}
+
+ipcMain.handle('inventory:units:list', async (event, productId: unknown) => {
+  if (typeof productId !== 'string' || productId.trim().length === 0) throw new Error('Select a valid product.');
+  return requestApi(
+    event,
+    `/api/v1/inventory/${encodeURIComponent(productId)}/units`,
+    'GET',
+    undefined,
+    'Unable to load product units.'
+  );
+});
+
+ipcMain.handle('inventory:units:set', async (event, productId: unknown, input: unknown) => {
+  if (typeof productId !== 'string' || productId.trim().length === 0) throw new Error('Select a valid product.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid product unit.');
+  const unit = input as Record<string, unknown>;
+  if (typeof unit.unitOfMeasure !== 'string' || typeof unit.baseUnitsPerUnit !== 'number' ||
+    !Number.isSafeInteger(unit.baseUnitsPerUnit) || unit.baseUnitsPerUnit < 1) {
+    throw new Error('Enter a unit name and a positive whole conversion ratio.');
+  }
+  return requestApi(
+    event,
+    `/api/v1/inventory/${encodeURIComponent(productId)}/units`,
+    'PUT',
+    unit,
+    'Unable to save the product unit.'
+  );
+});
+
 ipcMain.handle('inventory:transfers:list', async (event) => {
   const token = getBearerToken(event);
   if (!token) throw new Error('Sign in to load stock transfers.');
@@ -883,6 +998,9 @@ ipcMain.handle('purchasing:create', async (event, input: unknown) => {
   if (
     typeof order.supplierId !== 'string' ||
     (order.currency !== undefined && (typeof order.currency !== 'string' || order.currency.trim().length !== 3)) ||
+    typeof order.idempotencyKey !== 'string' ||
+    order.idempotencyKey.trim().length < 8 ||
+    order.idempotencyKey.length > 128 ||
     !Array.isArray(order.lines) ||
     order.lines.length === 0 ||
     order.lines.length > 100 ||
@@ -1329,6 +1447,113 @@ ipcMain.handle('sales:refunds:list', async (event) => {
   });
   if (!response.ok) throw await getApiError(response, 'Unable to load branch sale refunds.');
   return response.json();
+});
+
+ipcMain.handle('reports:financial-summary', async (event, input: unknown) => {
+  const token = getBearerToken(event);
+  if (!token) throw new Error('Sign in to load reports.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid report range.');
+  const range = input as Record<string, unknown>;
+  if (typeof range.from !== 'string' || typeof range.to !== 'string') throw new Error('Select a valid report range.');
+  if (range.branchId !== undefined && (typeof range.branchId !== 'string' || !range.branchId.trim() || range.branchId.length > 64)) {
+    throw new Error('Select a valid report branch.');
+  }
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/reports/financial-summary?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`,
+    {
+      headers: { Authorization: `Bearer ${token}`, ...getBranchHeaders(typeof range.branchId === 'string' ? range.branchId : undefined) },
+      signal: AbortSignal.timeout(10000)
+    }
+  );
+  if (!response.ok) throw await getApiError(response, 'Unable to load the financial summary.');
+  return response.json();
+});
+
+ipcMain.handle('reports:analytics', async (event, input: unknown) => {
+  const token = getBearerToken(event);
+  if (!token) throw new Error('Sign in to load product and sales analytics.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid analytics filters.');
+  const filters = input as Record<string, unknown>;
+  if (
+    typeof filters.from !== 'string' ||
+    typeof filters.to !== 'string' ||
+    !['day', 'week', 'month', 'year'].includes(String(filters.granularity)) ||
+    (filters.search !== undefined && typeof filters.search !== 'string') ||
+    (filters.categoryName !== undefined && typeof filters.categoryName !== 'string') ||
+    (filters.branchId !== undefined && (typeof filters.branchId !== 'string' || !filters.branchId.trim() || filters.branchId.length > 64))
+  ) {
+    throw new Error('Choose a valid date range, grouping and branch.');
+  }
+  const query = new URLSearchParams({
+    from: filters.from,
+    to: filters.to,
+    granularity: String(filters.granularity)
+  });
+  if (typeof filters.search === 'string' && filters.search.trim()) query.set('search', filters.search.trim());
+  if (typeof filters.categoryName === 'string' && filters.categoryName.trim()) query.set('category', filters.categoryName.trim());
+  const branchId = typeof filters.branchId === 'string' ? filters.branchId.trim() : undefined;
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/reports/analytics?${query.toString()}`,
+    {
+      headers: { Authorization: `Bearer ${token}`, ...getBranchHeaders(branchId) },
+      signal: AbortSignal.timeout(20000)
+    }
+  );
+  if (!response.ok) throw await getApiError(response, 'Unable to load product and sales analytics.');
+  return response.json();
+});
+
+ipcMain.handle('reports:audit-logs', async (event, input: unknown) => {
+  const token = getBearerToken(event);
+  if (!token) throw new Error('Sign in to load audit logs.');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid audit-log range.');
+  const range = input as Record<string, unknown>;
+  if (typeof range.from !== 'string' || typeof range.to !== 'string') throw new Error('Select a valid audit-log range.');
+  if (range.branchId !== undefined && (typeof range.branchId !== 'string' || !range.branchId.trim() || range.branchId.length > 64)) {
+    throw new Error('Select a valid audit-log branch.');
+  }
+  const limit = typeof range.limit === 'number' && Number.isSafeInteger(range.limit) && range.limit > 0 && range.limit <= 500
+    ? range.limit
+    : 100;
+  const response = await fetch(
+    `${API_BASE_URL}/api/v1/reports/audit-logs?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}&limit=${limit}`,
+    {
+      headers: { Authorization: `Bearer ${token}`, ...getBranchHeaders(typeof range.branchId === 'string' ? range.branchId : undefined) },
+      signal: AbortSignal.timeout(10000)
+    }
+  );
+  if (!response.ok) throw await getApiError(response, 'Unable to load audit logs.');
+  return response.json();
+});
+
+ipcMain.handle('workspace-drafts:get', async (event, key: unknown) => {
+  if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key)) {
+    throw new Error('Invalid workspace draft key.');
+  }
+  return requestApi(
+    event, `/api/v1/workspace-drafts/${encodeURIComponent(key)}`, 'GET', undefined,
+    'Unable to recover this saved draft.'
+  );
+});
+
+ipcMain.handle('workspace-drafts:save', async (event, key: unknown, input: unknown) => {
+  if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key)) {
+    throw new Error('Invalid workspace draft key.');
+  }
+  return requestApi(
+    event, `/api/v1/workspace-drafts/${encodeURIComponent(key)}`, 'PUT', input,
+    'Unable to save this draft.'
+  );
+});
+
+ipcMain.handle('workspace-drafts:delete', async (event, key: unknown, input: unknown) => {
+  if (typeof key !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key)) {
+    throw new Error('Invalid workspace draft key.');
+  }
+  return requestApi(
+    event, `/api/v1/workspace-drafts/${encodeURIComponent(key)}`, 'DELETE', input,
+    'Unable to clear this saved draft.'
+  );
 });
 
 ipcMain.handle('sales:refund', async (event, saleId: unknown, input: unknown) => {

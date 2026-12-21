@@ -82,8 +82,10 @@ async function grantRuntimeApplicationAccess(
       GRANT SELECT, INSERT ON TABLE ${qualifyTables(appendOnlyTableNames)} TO ${role}
     `);
   }
-  if (tableNames.includes('product_images')) {
-    await migrationPool.query(`GRANT DELETE ON TABLE ${schema}.product_images TO ${role}`);
+  const deletableTables = ['product_images', 'workspace_drafts']
+    .filter(tableName => tableNames.includes(tableName));
+  if (deletableTables.length > 0) {
+    await migrationPool.query(`GRANT DELETE ON TABLE ${qualifyTables(deletableTables)} TO ${role}`);
   }
   if (['sales', 'sale_lines', 'held_sales'].some(tableName => tableNames.includes(tableName))) {
     const salesTables = ['sales', 'sale_lines', 'held_sales'].filter(tableName => tableNames.includes(tableName));
@@ -123,7 +125,7 @@ async function grantRuntimeApplicationAccess(
       { name, privilege: 'SELECT' },
       { name, privilege: 'INSERT' }
     ]),
-    ...(tableNames.includes('product_images') ? [{ name: 'product_images', privilege: 'DELETE' }] : [])
+    ...deletableTables.map(name => ({ name, privilege: 'DELETE' }))
   ];
   const tableVerification = await runtimePool.query<{ all_granted: boolean }>(
     `SELECT bool_and(has_table_privilege(current_user, format('%I.%I', $1::text, name), privilege)) AS all_granted

@@ -37,6 +37,7 @@ const purchaseOrderLineSchema = z.object({
 export const createPurchaseOrderSchema = z.object({
   supplierId: z.string().trim().min(1).max(64),
   currency: z.string().trim().length(3).default('KES'),
+  idempotencyKey: z.string().trim().min(8).max(128),
   expectedDeliveryDate: z.string().date().optional(),
   discountMinor: z.number().int().min(0).max(2_000_000_000).optional(),
   taxMinor: z.number().int().min(0).max(2_000_000_000).optional(),
@@ -45,7 +46,7 @@ export const createPurchaseOrderSchema = z.object({
     .refine(lines => new Set(lines.map(line => line.productId)).size === lines.length, 'Each product may appear only once per purchase order.')
 }).strict();
 
-export const updatePurchaseOrderSchema = createPurchaseOrderSchema;
+export const updatePurchaseOrderSchema = createPurchaseOrderSchema.omit({ idempotencyKey: true });
 
 export const approvePurchaseOrderOverReceiptSchema = z.object({
   reason: z.string().trim().min(3).max(240),

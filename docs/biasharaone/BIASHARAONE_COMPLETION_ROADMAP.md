@@ -52,3 +52,4 @@ This is not a PostgreSQL cutover-readiness declaration. MongoDB remains the only
 - PowerShell `$env:POSTGRES_INTEGRATION_TESTS='1'; $env:MONGODB_INTEGRATION_TESTS='1'; npm run test -w @biasharaone/api -- --no-file-parallelism --maxWorkers=1` — **64 passed across 6 files**.
 - `npm run typecheck` — **passed** for API and desktop.
 - `npm run build` — **passed** for API and desktop.
+> **2026-12-18 reconciliation:** PostgreSQL 18.7 is the active runtime in `apps/api/src/server.ts`. The sections below retain historical migration-era MongoDB references and are not a description of the current normal runtime. Reconcile implementation claims against source, tests and PostgreSQL cutover evidence.

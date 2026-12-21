@@ -1,9 +1,13 @@
-import { Fragment, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useState, type FormEvent } from 'react';
 import type { LocalParty, LocalProduct, LocalPurchaseOrder, LocalReceiving, LocalSupplierReturn } from '../../../preload/index.js';
 import SupplierReturns from './SupplierReturns.js';
 import SupplierAccounts from './SupplierAccounts.js';
+import { useWorkspaceDraft, WorkspaceDraftStatus } from './use-workspace-draft.js';
 
 type Props = {
+  draftKey: string;
+  supplierReturnDraftKey: string;
+  supplierAccountsDraftKey: string;
   orders: LocalPurchaseOrder[];
   receivings: LocalReceiving[];
   supplierReturns: LocalSupplierReturn[];
@@ -19,6 +23,32 @@ type Props = {
 };
 
 type DraftLine = { productId: string; quantity: string; unitCost: string };
+type PurchaseOrderDraft = {
+  supplierId: string;
+  lines: DraftLine[];
+  overReceiptId: string;
+  overReceiptReason: string;
+  overReceiptQuantities: Record<string, string>;
+  pendingOverReceipt: { fingerprint: string; key: string } | null;
+  expectedDeliveryDate: string;
+  discount: string;
+  tax: string;
+  pendingCreate: { fingerprint: string; key: string } | null;
+  activeTab: 'orders' | 'returns' | 'suppliers';
+};
+const emptyPurchaseOrderDraft: PurchaseOrderDraft = {
+  supplierId: '',
+  lines: [{ productId: '', quantity: '1', unitCost: '' }],
+  overReceiptId: '',
+  overReceiptReason: '',
+  overReceiptQuantities: {},
+  pendingOverReceipt: null,
+  expectedDeliveryDate: '',
+  discount: '',
+  tax: '',
+  pendingCreate: null,
+  activeTab: 'orders'
+};
 
 function parseMinorUnits(value: string): number | null {
   const normalized = value.trim();
@@ -37,6 +67,9 @@ function statusLabel(status: LocalPurchaseOrder['status']): string {
 }
 
 export default function PurchaseOrders({
+  draftKey,
+  supplierReturnDraftKey,
+  supplierAccountsDraftKey,
   orders,
   receivings,
   supplierReturns,
@@ -64,8 +97,50 @@ export default function PurchaseOrders({
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState('');
   const [discount, setDiscount] = useState('');
   const [tax, setTax] = useState('');
+  const [pendingCreate, setPendingCreate] = useState<{ fingerprint: string; key: string } | null>(null);
   const [message, setMessage] = useState('');
   const [activeTab, setActiveTab] = useState<'orders' | 'returns' | 'suppliers'>('orders');
+  const draft = useWorkspaceDraft<PurchaseOrderDraft>(draftKey, emptyPurchaseOrderDraft, apiOnline);
+  const [hydratedDraft, setHydratedDraft] = useState('');
+  const loadKey = `${draftKey}:${draft.loadVersion}`;
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft === loadKey) return;
+    setSupplierId(draft.value.supplierId);
+    setLines(draft.value.lines);
+    setOverReceiptId(draft.value.overReceiptId);
+    setOverReceiptReason(draft.value.overReceiptReason);
+    setOverReceiptQuantities(draft.value.overReceiptQuantities);
+    setPendingOverReceipt(draft.value.pendingOverReceipt);
+    setExpectedDeliveryDate(draft.value.expectedDeliveryDate);
+    setDiscount(draft.value.discount);
+    setTax(draft.value.tax);
+    setPendingCreate(draft.value.pendingCreate);
+    setActiveTab(draft.value.activeTab);
+    setHydratedDraft(loadKey);
+  }, [draft.ready, draft.value, hydratedDraft, loadKey]);
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft !== loadKey) return;
+    draft.setValue(current => ({
+      ...current,
+      supplierId,
+      lines,
+      overReceiptId,
+      overReceiptReason,
+      overReceiptQuantities,
+      pendingOverReceipt,
+      expectedDeliveryDate,
+      discount,
+      tax,
+      pendingCreate,
+      activeTab
+    }));
+  }, [
+    activeTab, discount, draft.ready, draft.setValue, expectedDeliveryDate, hydratedDraft,
+    lines, loadKey, overReceiptId, overReceiptQuantities, overReceiptReason,
+    pendingOverReceipt, pendingCreate, supplierId, tax
+  ]);
 
   async function createOrder(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -93,22 +168,61 @@ export default function PurchaseOrders({
       return;
     }
 
+    const fingerprint = JSON.stringify({
+      supplierId: selectedSupplierId,
+      currency: 'KES',
+      expectedDeliveryDate: expectedDeliveryDate || null,
+      discountMinor: discountMinor ?? 0,
+      taxMinor: taxMinor ?? 0,
+      lines: [...validLines].sort((a, b) => a.productId.localeCompare(b.productId))
+    });
+    const idempotencyKey = pendingCreate?.fingerprint === fingerprint
+      ? pendingCreate.key
+      : crypto.randomUUID();
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingCreate(pending);
     setSaving(true);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        supplierId: selectedSupplierId,
+        lines,
+        expectedDeliveryDate,
+        discount,
+        tax,
+        pendingCreate: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Purchase order was not submitted because its recovery draft could not be saved.');
+        return;
+      }
       await window.biasharaOne.createPurchaseOrder({
         supplierId: selectedSupplierId,
         currency: 'KES',
+        idempotencyKey,
         ...(expectedDeliveryDate ? { expectedDeliveryDate } : {}),
         ...(discountMinor !== null ? { discountMinor } : {}),
         ...(taxMinor !== null ? { taxMinor } : {}),
         lines: validLines
       });
-      setLines([{ productId: activeProducts[0]?.id ?? '', quantity: '1', unitCost: '' }]);
+      const clearedLines = [{ productId: activeProducts[0]?.id ?? '', quantity: '1', unitCost: '' }];
+      setLines(clearedLines);
       setExpectedDeliveryDate('');
       setDiscount('');
       setTax('');
-      setMessage('Draft purchase order created.');
+      setPendingCreate(null);
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        lines: clearedLines,
+        expectedDeliveryDate: '',
+        discount: '',
+        tax: '',
+        pendingCreate: null
+      });
+      setMessage(clearedDraft
+        ? 'Draft purchase order created.'
+        : 'Draft purchase order created, but its saved form could not be cleared.');
       await onChanged();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The purchase order could not be created.');
@@ -146,10 +260,22 @@ export default function PurchaseOrders({
     const idempotencyKey = pendingOverReceipt?.fingerprint === fingerprint
       ? pendingOverReceipt.key
       : crypto.randomUUID();
-    setPendingOverReceipt({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingOverReceipt(pending);
     setOverReceiptSaving(true);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        overReceiptId: order.id,
+        overReceiptReason,
+        overReceiptQuantities,
+        pendingOverReceipt: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Approval was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.approvePurchaseOrderOverReceipt(order.id, {
         reason: overReceiptReason.trim(),
         idempotencyKey,
@@ -159,7 +285,16 @@ export default function PurchaseOrders({
       setOverReceiptReason('');
       setOverReceiptQuantities({});
       setPendingOverReceipt(null);
-      setMessage(`Additional receiving allowance approved for ${order.orderNumber}.`);
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        overReceiptId: '',
+        overReceiptReason: '',
+        overReceiptQuantities: {},
+        pendingOverReceipt: null
+      });
+      setMessage(clearedDraft
+        ? `Additional receiving allowance approved for ${order.orderNumber}.`
+        : `Additional receiving allowance approved for ${order.orderNumber}, but its saved draft could not be cleared.`);
       await onChanged();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The over-receipt approval could not be recorded.');
@@ -169,6 +304,13 @@ export default function PurchaseOrders({
   }
 
   return <div className="purchasing-page" id="purchasing">
+    <WorkspaceDraftStatus
+      status={draft.status}
+      lastSavedAt={draft.lastSavedAt}
+      error={draft.error}
+      onRetry={() => void draft.retry()}
+      onReload={() => void draft.reload()}
+    />
     <div className="purchasing-tabs" role="tablist" aria-label="Purchasing workspace">
       <button type="button" role="tab" aria-selected={activeTab === 'orders'} className={activeTab === 'orders' ? 'purchasing-tab active' : 'purchasing-tab'} onClick={() => setActiveTab('orders')}>
         Purchase orders <span>{orders.length}</span>
@@ -288,11 +430,19 @@ export default function PurchaseOrders({
       {!canManageOrders && <p className="form-message purchase-readonly-note">Purchase order creation and approval are restricted to owners and branch managers.</p>}
     </article>
     </section> : activeTab === 'returns' ? <SupplierReturns
+      draftKey={supplierReturnDraftKey}
       receivings={receivings}
       supplierReturns={supplierReturns}
       apiOnline={apiOnline}
       canReturn={canManageReturns}
       onChanged={onChanged}
-    /> : <SupplierAccounts suppliers={suppliers} products={products} apiOnline={apiOnline} canManage={canManageOrders} canApprove={canApproveOrders} />}
+    /> : <SupplierAccounts
+      draftKey={supplierAccountsDraftKey}
+      suppliers={suppliers}
+      products={products}
+      apiOnline={apiOnline}
+      canManage={canManageOrders}
+      canApprove={canApproveOrders}
+    />}
   </div>;
 }

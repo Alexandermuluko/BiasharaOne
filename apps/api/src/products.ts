@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const createProductSchema = z.object({
   name: z.string().trim().min(1).max(160),
   sku: z.string().trim().max(80).optional(),
+  categoryName: z.string().trim().min(1).max(100).optional(),
   priceMinor: z.number().int().nonnegative().max(2_000_000_000),
   currency: z.string().trim().length(3).default('KES'),
   quantityPrecision: z.number().int().min(0).max(3).optional(),
@@ -12,6 +13,7 @@ export const createProductSchema = z.object({
 export const updateProductSchema = z.object({
   name: z.string().trim().min(1).max(160).optional(),
   sku: z.string().trim().max(80).nullable().optional(),
+  categoryName: z.string().trim().min(1).max(100).nullable().optional(),
   priceMinor: z.number().int().nonnegative().max(2_000_000_000).optional(),
   currency: z.string().trim().length(3).optional(),
   quantityPrecision: z.number().int().min(0).max(3).optional(),

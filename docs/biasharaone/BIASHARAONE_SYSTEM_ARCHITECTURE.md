@@ -45,6 +45,30 @@ A separate control-plane API and admin application manage:
 
 The control plane shall not become an implicit business database or expose customer records.
 
+### 2.4 Separate platform and shop administration interfaces
+
+BiasharaOne shall retain two separate administration interfaces:
+
+1. **Platform Admin UI/API** — operated by BiasharaOne platform staff for
+   business/customer onboarding, branch creation and assignment, installation
+   and edition management, subscriptions/licensing, feature entitlements,
+   health monitoring, support and platform audit. Platform operators and
+   customer businesses must not share one dashboard or authentication boundary.
+   Customers must not independently create or provision branches through this
+   interface.
+2. **Shop Owner Admin UI/Remote Portal** — operated privately by an
+   authorized customer business owner for monitoring that business only:
+   sales/revenue, inventory/low stock, staff/branch performance, customer debt,
+   supplier balances and authorized business operations. Shop-owner access is
+   limited to the owner's business and branches assigned by the Platform
+   Administrator.
+
+The Local Shop Application remains the separate daily operational application.
+The two administrative interfaces must remain separate in UI/navigation,
+authentication, authorization/roles, business and branch data access and audit
+trails. They are future/long-term architecture requirements and are not merged
+for this repository task.
+
 ## 3. Components
 
 ```text

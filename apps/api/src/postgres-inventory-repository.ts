@@ -1470,6 +1470,34 @@ export class PostgresInventoryRepository implements InventoryRepository, Invento
     this.assertBranch(command.branchId);
     this.assertActor(command.actorId);
     return this.withTransaction(async client => {
+      const fingerprint = this.fingerprint({
+        supplierId: command.supplierId,
+        currency: command.currency,
+        expectedDeliveryDate: command.expectedDeliveryDate ?? null,
+        discountMinor: command.discountMinor ?? 0,
+        taxMinor: command.taxMinor ?? 0,
+        taxConfiguration: command.taxConfiguration ?? {},
+        lines: [...command.lines]
+          .map(line => ({
+            productId: line.productId,
+            quantity: line.quantity,
+            unitOfMeasure: line.unitOfMeasure ?? null,
+            unitCostMinor: line.unitCostMinor
+          }))
+          .sort((a, b) => a.productId.localeCompare(b.productId))
+      });
+      const existing = await client.query<{ id: string; idempotency_fingerprint: string }>(`
+        SELECT id, idempotency_fingerprint
+        FROM ${this.schema}.purchase_orders
+        WHERE business_id = $1 AND branch_id = $2 AND idempotency_key = $3
+      `, [command.businessId, command.branchId, command.idempotencyKey]);
+      if (existing.rows[0]) {
+        if (existing.rows[0].idempotency_fingerprint !== fingerprint) {
+          throw new IdempotencyConflictError();
+        }
+        return this.getPurchaseOrder(client, command.businessId, command.branchId, existing.rows[0].id);
+      }
+
       const supplier = await client.query<{ id: string; name: string }>(`
         SELECT id, name FROM ${this.schema}.parties
         WHERE business_id = $1 AND id = $2 AND kind = 'supplier' AND active
@@ -1507,20 +1535,36 @@ export class PostgresInventoryRepository implements InventoryRepository, Invento
       }
 
       const id = randomUUID();
-      await client.query(`
+      const inserted = await client.query<{ id: string }>(`
         INSERT INTO ${this.schema}.purchase_orders (
           id, business_id, branch_id, order_number, supplier_id, supplier_name,
           currency, status, total_cost_minor, created_by,
-          expected_delivery_date, discount_minor, tax_minor, tax_configuration
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'draft', $8, $9, $10, $11, $12, $13::jsonb)
+          expected_delivery_date, discount_minor, tax_minor, tax_configuration,
+          idempotency_key, idempotency_fingerprint
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'draft', $8, $9, $10, $11, $12, $13::jsonb, $14, $15)
+        ON CONFLICT (business_id, branch_id, idempotency_key) DO NOTHING
+        RETURNING id
       `, [
         id, command.businessId, command.branchId, `PO-${id.slice(0, 8).toUpperCase()}`,
         supplierRow.id, supplierRow.name, command.currency, totalCostMinor, command.actorId,
         command.expectedDeliveryDate ?? null,
         command.discountMinor ?? 0,
         command.taxMinor ?? 0,
-        JSON.stringify(command.taxConfiguration ?? {})
+        JSON.stringify(command.taxConfiguration ?? {}),
+        command.idempotencyKey,
+        fingerprint
       ]);
+      if (!inserted.rows[0]) {
+        const concurrent = await client.query<{ id: string; idempotency_fingerprint: string }>(`
+          SELECT id, idempotency_fingerprint
+          FROM ${this.schema}.purchase_orders
+          WHERE business_id = $1 AND branch_id = $2 AND idempotency_key = $3
+        `, [command.businessId, command.branchId, command.idempotencyKey]);
+        if (!concurrent.rows[0] || concurrent.rows[0].idempotency_fingerprint !== fingerprint) {
+          throw new IdempotencyConflictError();
+        }
+        return this.getPurchaseOrder(client, command.businessId, command.branchId, concurrent.rows[0].id);
+      }
       for (const line of lines) {
         await client.query(`
           INSERT INTO ${this.schema}.purchase_order_lines (

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type { LocalInvitation, LocalInvitationBranch, LocalInvitationRole, LocalWorkspaceUser } from '../../../preload/index.js';
+import type { LocalAdminBranch, LocalAdminMember, LocalInvitation, LocalInvitationBranch, LocalInvitationRole, LocalWorkspaceUser } from '../../../preload/index.js';
 
 type Props = {
   apiOnline: boolean;
@@ -10,6 +10,8 @@ export default function IdentityManagement({ apiOnline, onAccepted }: Props) {
   const [roles, setRoles] = useState<LocalInvitationRole[]>([]);
   const [branches, setBranches] = useState<LocalInvitationBranch[]>([]);
   const [invitations, setInvitations] = useState<LocalInvitation[]>([]);
+  const [adminBranches, setAdminBranches] = useState<LocalAdminBranch[]>([]);
+  const [adminMembers, setAdminMembers] = useState<LocalAdminMember[]>([]);
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [roleId, setRoleId] = useState('');
@@ -35,6 +37,12 @@ export default function IdentityManagement({ apiOnline, onAccepted }: Props) {
       setBranches(branchResult.data);
       setInvitations(invitationResult.data);
       setRoleId(current => roleResult.data.some(role => role.id === current) ? current : roleResult.data[0]?.id ?? '');
+      const [branchesResult, membersResult] = await Promise.allSettled([
+        window.biasharaOne.listAdminBranches(),
+        window.biasharaOne.listAdminMembers()
+      ]);
+      if (branchesResult.status === 'fulfilled') setAdminBranches(branchesResult.value.data);
+      if (membersResult.status === 'fulfilled') setAdminMembers(membersResult.value.data);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Invitation administration is unavailable.');
     } finally {
@@ -197,6 +205,23 @@ export default function IdentityManagement({ apiOnline, onAccepted }: Props) {
           </div>}
         </div>)}
     </div>
+
+    {(adminBranches.length > 0 || adminMembers.length > 0) && <div className="identity-admin-lists">
+      {adminBranches.length > 0 && <div>
+        <h3>Branches</h3>
+        {adminBranches.map(branch => <div className="identity-invitation-row" key={branch.id}>
+          <div className="identity-invitation-info"><strong>{branch.name}</strong><span>{branch.code} · {branch.timezone}</span></div>
+          <span className={`identity-invitation-status status-${branch.status}`}>{branch.status}</span>
+        </div>)}
+      </div>}
+      {adminMembers.length > 0 && <div>
+        <h3>Members</h3>
+        {adminMembers.map(member => <div className="identity-invitation-row" key={member.id}>
+          <div className="identity-invitation-info"><strong>{member.fullName}</strong><span>{member.email} · {member.role}</span><small>{member.branchIds.length} branch assignment(s)</small></div>
+          <span className={`identity-invitation-status status-${member.active ? 'active' : 'inactive'}`}>{member.active ? 'active' : 'inactive'}</span>
+        </div>)}
+      </div>}
+    </div>}
 
     <form className="identity-accept-form" onSubmit={acceptExistingInvitation}>
       <label>Accept an invitation while signed in<input value={acceptanceToken} onChange={event => setAcceptanceToken(event.target.value)} placeholder="Paste the one-time invitation token" pattern="[A-Za-z0-9_-]{43}" required /></label>

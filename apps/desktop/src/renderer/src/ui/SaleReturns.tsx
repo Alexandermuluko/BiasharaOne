@@ -1,13 +1,27 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { LocalSale, LocalSaleRefund } from '../../../preload/index.js';
+import { useWorkspaceDraft, WorkspaceDraftStatus } from './use-workspace-draft.js';
 
 type Props = {
+  draftKey: string;
   sales: LocalSale[];
   refunds: LocalSaleRefund[];
   apiOnline: boolean;
   registerOpen: boolean;
   canRefund: boolean;
   onChanged: () => Promise<void>;
+};
+type SaleReturnDraft = {
+  saleId: string;
+  reason: string;
+  quantities: Record<string, string>;
+  pendingRefund: { fingerprint: string; key: string } | null;
+};
+const emptySaleReturnDraft: SaleReturnDraft = {
+  saleId: '',
+  reason: '',
+  quantities: {},
+  pendingRefund: null
 };
 
 function formatKes(minorUnits: number): string {
@@ -19,13 +33,30 @@ function allocatedRefund(totalMinor: number, returnedQuantity: number, soldQuant
   return Number((numerator + BigInt(soldQuantity) / 2n) / BigInt(soldQuantity));
 }
 
-export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, canRefund, onChanged }: Props) {
+export default function SaleReturns({ draftKey, sales, refunds, apiOnline, registerOpen, canRefund, onChanged }: Props) {
   const [saleId, setSaleId] = useState('');
   const [reason, setReason] = useState('');
   const [quantities, setQuantities] = useState<Record<string, string>>({});
   const [pendingRefund, setPendingRefund] = useState<{ fingerprint: string; key: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
+  const draft = useWorkspaceDraft<SaleReturnDraft>(draftKey, emptySaleReturnDraft, apiOnline);
+  const [hydratedDraft, setHydratedDraft] = useState('');
+  const loadKey = `${draftKey}:${draft.loadVersion}`;
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft === loadKey) return;
+    setSaleId(draft.value.saleId);
+    setReason(draft.value.reason);
+    setQuantities(draft.value.quantities);
+    setPendingRefund(draft.value.pendingRefund);
+    setHydratedDraft(loadKey);
+  }, [draft.ready, draft.value, hydratedDraft, loadKey]);
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft !== loadKey) return;
+    draft.setValue(current => ({ ...current, saleId, reason, quantities, pendingRefund }));
+  }, [draft.ready, draft.setValue, hydratedDraft, loadKey, pendingRefund, quantities, reason, saleId]);
 
   const returnableSales = useMemo(() => sales.filter(sale =>
     sale.lines.some(line => (line.returnedQuantity ?? 0) < line.quantity)
@@ -76,16 +107,37 @@ export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, c
     const idempotencyKey = pendingRefund?.fingerprint === fingerprint
       ? pendingRefund.key
       : crypto.randomUUID();
-    setPendingRefund({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingRefund(pending);
     setSaving(true);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        saleId: selectedSale.id,
+        reason: reason.trim(),
+        quantities,
+        pendingRefund: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Refund was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.refundSale(selectedSale.id, { ...submission, idempotencyKey });
       setPendingRefund(null);
       setSaleId('');
       setReason('');
       setQuantities({});
-      setMessage('Cash refund recorded and returned stock restored.');
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        saleId: '',
+        reason: '',
+        quantities: {},
+        pendingRefund: null
+      });
+      setMessage(clearedDraft
+        ? 'Cash refund recorded and returned stock restored.'
+        : 'Cash refund recorded and returned stock restored, but its saved draft could not be cleared.');
       await onChanged();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The sale refund could not be recorded.');
@@ -95,6 +147,13 @@ export default function SaleReturns({ sales, refunds, apiOnline, registerOpen, c
   }
 
   return <section className="pos-history-panel sale-returns-layout">
+    <WorkspaceDraftStatus
+      status={draft.status}
+      lastSavedAt={draft.lastSavedAt}
+      error={draft.error}
+      onRetry={() => void draft.retry()}
+      onReload={() => void draft.reload()}
+    />
     <article className="panel sale-history-card">
       <div className="catalogue-heading">
         <div><p className="panel-eyebrow">RECENT ACTIVITY</p><h2>Recent sales <span className="item-count">{sales.length}</span></h2></div>

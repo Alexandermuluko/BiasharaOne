@@ -115,7 +115,7 @@ The current Local implementation provides a deliberately bounded first inventory
 - `GET /api/v1/inventory/receivings` returns at most the latest 100 supplier receiving documents for the selected branch.
 - `POST /api/v1/inventory/receivings` accepts a supplier ID, optional approved `purchaseOrderId`, supplier document number, currency (defaults to `KES`), idempotency key and 1–100 unique product lines with positive whole-unit quantities and unit cost in minor units.
 - `GET /api/v1/purchase-orders` returns at most the latest 100 orders for the selected branch.
-- `POST /api/v1/purchase-orders` creates a draft from an active supplier and 1–100 unique active product lines with whole-unit quantities and unit costs in minor units.
+- `POST /api/v1/purchase-orders` creates a draft from an active supplier and 1–100 unique active product lines with whole-unit quantities and unit costs in minor units. It requires a branch-scoped `idempotencyKey`; retries with the same key and payload return the original order, while the same key with a different payload is rejected.
 - `POST /api/v1/purchase-orders/{purchaseOrderId}/approve` approves a draft order. Only owners and branch managers may create or approve orders; inventory officers may read orders and receive against approved orders.
 - `GET /api/v1/supplier-returns` returns at most the latest 100 return documents for the selected branch.
 - `POST /api/v1/supplier-returns` accepts an original receiving ID, reason, idempotency key, and 1–100 unique product quantities. Only owners and branch managers may create returns.

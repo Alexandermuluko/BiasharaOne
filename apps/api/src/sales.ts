@@ -391,8 +391,14 @@ export interface CustomerRepaymentCommand {
 export interface FinancialSummary {
   businessId: string;
   branchId: string;
+  branchName: string;
   dateFrom: string;
   dateTo: string;
+  totalTransactions: number;
+  averageTransactionMinor: number;
+  itemsSold: number;
+  refundedTransactions: number;
+  grossSalesMinor: number;
   totalSalesMinor: number;
   confirmedSalesMinor: number;
   refundsMinor: number;
@@ -401,8 +407,98 @@ export interface FinancialSummary {
   taxMinor: number;
   cashCollectedMinor: number;
   nonCashCollectedMinor: number;
+  mpesaCollectedMinor: number;
+  creditSalesMinor: number;
+  customerRepaymentsMinor: number;
   outstandingCustomerMinor: number;
   pendingPaymentMinor: number;
+  failedPaymentMinor: number;
+  inventoryMetricsAvailable: false;
+  purchasingMetricsAvailable: false;
+}
+
+export type AnalyticsGranularity = 'day' | 'week' | 'month' | 'year';
+
+export interface ProductPerformance {
+  productId: string;
+  name: string;
+  sku: string | null;
+  categoryName: string | null;
+  quantitySold: number;
+  quantityReturned: number;
+  netQuantity: number;
+  grossSalesMinor: number;
+  discountsMinor: number;
+  refundsMinor: number;
+  netSalesMinor: number;
+  averageSellingPriceMinor: number | null;
+  grossMarginMinor: number | null;
+  performance: 'high' | 'moderate' | 'low' | 'no_sales';
+}
+
+export interface AnalyticsCategoryPerformance {
+  categoryName: string;
+  productCount: number;
+  quantitySold: number;
+  quantityReturned: number;
+  discountsMinor: number;
+  netSalesMinor: number;
+}
+
+export interface AnalyticsTrendPoint {
+  periodStart: string;
+  transactionCount: number;
+  quantitySold: number;
+  quantityReturned: number;
+  grossSalesMinor: number;
+  discountsMinor: number;
+  refundsMinor: number;
+  netSalesMinor: number;
+  cashCollectedMinor: number;
+  mpesaCollectedMinor: number;
+}
+
+export interface AnalyticsComparison {
+  currentNetSalesMinor: number;
+  previousNetSalesMinor: number;
+  growthPercent: number | null;
+  currentTransactions: number;
+  previousTransactions: number;
+}
+
+export interface SalesAnalytics {
+  businessId: string;
+  branchId: string;
+  branchName: string;
+  dateFrom: string;
+  dateTo: string;
+  granularity: AnalyticsGranularity;
+  comparison: AnalyticsComparison;
+  branchPerformance: Array<{
+    branchId: string;
+    branchName: string;
+    netSalesMinor: number;
+    transactionCount: number;
+    cashCollectedMinor: number;
+    mpesaCollectedMinor: number;
+  }>;
+  products: ProductPerformance[];
+  categories: AnalyticsCategoryPerformance[];
+  trends: AnalyticsTrendPoint[];
+}
+
+export interface WorkspaceDraftSnapshot {
+  key: string;
+  payload: Record<string, unknown>;
+  revision: number;
+  updatedAt: string;
+}
+
+export class WorkspaceDraftConflictError extends Error {
+  constructor(readonly currentRevision: number | null) {
+    super('This draft changed in another window. Reload it before saving again.');
+    this.name = 'WorkspaceDraftConflictError';
+  }
 }
 
 export interface SalesRepository {
@@ -424,6 +520,45 @@ export interface SalesRepository {
   reversePayment?(command: PaymentReversalCommand): Promise<{ id: string; amountMinor: number; status: 'pending' | 'confirmed' | 'failed' }>;
   repayCustomerAccount?(command: CustomerRepaymentCommand): Promise<{ customerId: string; balanceAfterMinor: number }>;
   getFinancialSummary?(businessId: string, branchId: string, dateFrom: string, dateTo: string): Promise<FinancialSummary>;
+  getSalesAnalytics?(
+    businessId: string,
+    branchId: string,
+    dateFrom: string,
+    dateTo: string,
+    granularity: AnalyticsGranularity,
+    search?: string,
+    categoryName?: string
+  ): Promise<SalesAnalytics>;
+  getWorkspaceDraft?(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string
+  ): Promise<WorkspaceDraftSnapshot | null>;
+  saveWorkspaceDraft?(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string,
+    payload: Record<string, unknown>,
+    expectedRevision: number
+  ): Promise<WorkspaceDraftSnapshot>;
+  deleteWorkspaceDraft?(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string,
+    expectedRevision: number
+  ): Promise<void>;
+  listAuditLogs?(businessId: string, branchId: string, dateFrom: string, dateTo: string, limit: number): Promise<Array<{
+    id: string;
+    actorId: string;
+    action: string;
+    entityType: string;
+    entityId: string;
+    outcome: string;
+    createdAt: string;
+  }>>;
   listTaxClasses?(businessId: string): Promise<TaxClassRecord[]>;
   upsertTaxClass?(businessId: string, actorId: string, input: TaxClassInput): Promise<TaxClassRecord>;
 }
@@ -488,6 +623,13 @@ export class SaleAmountError extends Error {
   constructor() {
     super('The sale total exceeds the supported monetary range.');
     this.name = 'SaleAmountError';
+  }
+}
+
+export class SaleCreditLimitExceededError extends Error {
+  constructor() {
+    super('This credit sale would exceed the customer credit limit.');
+    this.name = 'SaleCreditLimitExceededError';
   }
 }
 

@@ -31,6 +31,127 @@ A backup is successful only after:
 
 The application must not claim automatic backup success from file creation alone.
 
+## Authorized prerequisite preparation (not recovery acceptance)
+
+The current implementation requires a dedicated backup role, a separate restore
+administrator, and a separately pre-created empty restore database. These are
+preparation steps only; role/database creation and migration application are not
+performed by this repository task.
+
+### Backup role
+
+Provision `biasharaone_backup` only after reviewing global role-name conflicts.
+Required attributes:
+
+- `LOGIN`
+- `NOINHERIT`
+- `NOSUPERUSER`
+- `NOCREATEDB`
+- `NOCREATEROLE`
+- `BYPASSRLS`
+
+On the source database, the role needs:
+
+- `CONNECT` to the source database;
+- `USAGE` on `public`;
+- `SELECT` on application tables and the migration ledger;
+- `USAGE, SELECT` on sequences.
+
+The role must not receive DDL, INSERT, UPDATE, DELETE, database creation or role
+administration privileges. `BYPASSRLS` is required for the documented `pg_dump`
+workflow to include tenant rows hidden by forced RLS. It must remain separate
+from runtime and migration roles.
+
+### Restore administrator
+
+The routine restore CLI now uses a dedicated non-superuser restore administrator
+with:
+
+- `NOSUPERUSER`
+- `NOCREATEDB`
+- `NOCREATEROLE`
+- `NOBYPASSRLS`
+- separate from runtime, migration and backup credentials.
+
+The authorized DBA pre-creates the target database and makes
+`biasharaone_restore_admin` the target database owner and owner of the required
+restore schemas. The CLI uses `pg_restore --no-owner --no-acl`, so restored
+application objects are owned by the restore administrator rather than source
+roles, and the CLI reconfigures runtime/migration access afterward.
+
+This removes the routine superuser and `REASSIGN OWNED` requirement for
+application-only archives. Extensions, event triggers or other privileged objects
+that require cluster/database privileges beyond the restore role remain an
+exceptional DBA procedure and must not be silently skipped.
+
+The authorized database administrator must pre-create the target database and
+empty `public` schema. The CLI requires that the target has no application objects
+and refuses any target containing non-system relations. The restore database must
+have a name different from the archive source. Set
+`POSTGRES_RESTORE_AUTHORIZED_DATABASE` to that exact target database name; the
+restore URL must match it.
+
+### Provisioning sequence
+
+1. Confirm PostgreSQL 18 and PostgreSQL 18 `pg_dump`/`pg_restore`.
+2. Confirm global role names do not already represent different credentials.
+3. Through an approved PostgreSQL administrator:
+   - create or normalize `biasharaone_backup`;
+   - create or normalize `biasharaone_restore_admin`;
+   - apply source database grants to the backup role;
+   - pre-create the separately authorized empty target database;
+   - grant the restore role the target/database/schema privileges needed for restore;
+   - keep runtime and migration roles separate.
+4. Configure protected local `.env` entries:
+
+   - `POSTGRES_BACKUP_URL=...`
+   - `POSTGRES_RESTORE_URL=...`
+
+   Do not place passwords in source code or chat. Password values belong in
+   protected local environment/credential storage. Passphrases are entered
+   interactively and must never be set as environment variables or command arguments.
+5. Keep `.env`, credential files and backup passphrases out of Git.
+6. Review the target authorization and emptiness before any future restore command.
+
+See [BACKUP_RESTORE_PREREQUISITES.sql](BACKUP_RESTORE_PREREQUISITES.sql).
+That file is an operational plan marked for later authorized execution and must
+not be run by this preparation task.
+
+### Restore safety review
+
+- The CLI compares target and archive source database names.
+- It rejects targets containing application objects.
+- It requires the restore target to differ from the source.
+- It verifies/decrypts the archive before writing the plaintext dump.
+- Restore uses `pg_restore --single-transaction --exit-on-error`.
+- The plaintext dump is in a unique OS-temp directory and is removed in `finally`;
+  restore should not create or leave an archive on success/failure when cleanup works.
+- Backup reads source metadata/data and should not modify source records.
+- Errors are printed to the operator/terminal and should not include URLs or passphrases.
+
+### Windows limitations
+
+The restore implementation uses unique temp directories and `0o600` where supported.
+On Windows, Node modes do not guarantee NTFS ACL semantics. User-level ACL inheritance,
+folder ACL policy and antivirus/user-profile policy may differ. The operator must
+confirm that the temp volume and containing profile directory are protected from
+other users and verify actual plaintext cleanup with an authorized manual drill.
+This implementation should not claim Windows ACL hardening unless those checks pass.
+
+## Manual acceptance procedure
+
+Preparation is complete only after an authorized DBA can provide/document:
+
+- dedicated backup and restore roles;
+- source and target database names;
+- separate target database ownership/authorization;
+- protected environment entries;
+- PostgreSQL 18 matching `pg_dump`/`pg_restore`.
+
+Do not run backup or restore for preparation acceptance. Recovery is accepted only
+after a later, separately authorized drill succeeds and verifies data, migrations,
+RLS, runtime-role access and cleanup.
+
 ## Executed isolated verification
 
 The opt-in PostgreSQL integration suite performs a non-production schema-level drill against the PostgreSQL 18 test database:

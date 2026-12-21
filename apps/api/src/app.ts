@@ -11,7 +11,7 @@ import { assignCustomRoleSchema, createCustomRoleSchema, CustomRoleAssignmentInp
 import { createProductSchema, productImageSchema, ResourceConflictError, updateProductSchema, type ProductRepository } from './products.js';
 import { createPartySchema, PartyNotFoundError, partyKinds, supplierProductLinkSchema, updatePartySchema, type PartyRepository } from './parties.js';
 import { adjustInventorySchema, approvePurchaseOrderOverReceiptSchema, createPurchaseOrderSchema, createStockTransferSchema, createSupplierReturnSchema, DuplicateReceivingDocumentError, IdempotencyConflictError, InsufficientStockError, inventoryCountLineSchema, InventoryCountApprovalError, InventoryCountNotFoundError, InventoryCountStateError, InventoryProductNotFoundError, InventoryQuantityPrecisionError, InventoryReconciliationError, InventoryUnitConversionError, lowStockThresholdSchema, productUnitConversionSchema, PostgresInventoryWorkflowUnavailableError, PurchaseOrderAmountError, PurchaseOrderLineMismatchError, PurchaseOrderNotFoundError, PurchaseOrderQuantityExceededError, PurchaseOrderStateError, PurchaseOrderSupplierMismatchError, receiveGoodsSchema, receiveStockTransferSchema, ReceivingAmountError, startInventoryCountSchema, supplierPayableSettlementReverseSchema, supplierPayableSettlementSchema, supplierReturnSettlementReverseSchema, supplierReturnSettlementSchema, transferActionSchema, SupplierNotFoundError, StockTransferBranchMismatchError, StockTransferInsufficientStockError, StockTransferLineMismatchError, StockTransferNotFoundError, StockTransferQuantityExceededError, StockTransferStateError, SupplierReturnAmountError, SupplierReturnInsufficientStockError, SupplierReturnLineMismatchError, SupplierReturnNotFoundError, SupplierReturnQuantityExceededError, SupplierReturnReceivingNotFoundError, updatePurchaseOrderSchema, type InventoryControlsRepository, type InventoryRepository } from './inventory.js';
-import { checkoutSaleSchema, closeShiftSchema, customerRepaymentSchema, HeldSaleConflictError, HeldSaleIdempotencyConflictError, HeldSaleNotFoundError, HeldSaleOwnershipError, holdSaleSchema, InsufficientTenderError, openShiftSchema, paymentCallbackSchema, paymentReversalSchema, refundSaleSchema, RegisterAlreadyOpenError, RegisterShiftClosedError, RegisterShiftRequiredError, SaleAmountError, SaleCustomerNotFoundError, SaleIdempotencyConflictError, SaleInsufficientStockError, SaleProductNotFoundError, SaleRefundIdempotencyConflictError, SaleRefundInsufficientCashError, SaleRefundLineMismatchError, SaleRefundNotFoundError, SaleRefundQuantityExceededError, SaleRefundRegisterRequiredError, taxClassSchema, taxPolicySchema, type SalesRepository } from './sales.js';
+import { checkoutSaleSchema, closeShiftSchema, customerRepaymentSchema, HeldSaleConflictError, HeldSaleIdempotencyConflictError, HeldSaleNotFoundError, HeldSaleOwnershipError, holdSaleSchema, InsufficientTenderError, openShiftSchema, paymentCallbackSchema, paymentReversalSchema, refundSaleSchema, RegisterAlreadyOpenError, RegisterShiftClosedError, RegisterShiftRequiredError, SaleAmountError, SaleCreditLimitExceededError, SaleCustomerNotFoundError, SaleIdempotencyConflictError, SaleInsufficientStockError, SaleProductNotFoundError, SaleRefundIdempotencyConflictError, SaleRefundInsufficientCashError, SaleRefundLineMismatchError, SaleRefundNotFoundError, SaleRefundQuantityExceededError, SaleRefundRegisterRequiredError, taxClassSchema, taxPolicySchema, WorkspaceDraftConflictError, type SalesRepository } from './sales.js';
 import { acceptInvitationSchema, createInvitationSchema, IdentityInvitationConflictError, IdentityInvitationError, IdentityWorkflowAuthorizationError, IdentityWorkflowRateLimitError, passwordRecoveryConfirmSchema, passwordRecoveryRequestSchema, PasswordRecoveryError, type IdentityWorkflowService } from './identity-workflows.js';
 import { EmailDeliveryError } from './email-delivery.js';
 
@@ -39,6 +39,30 @@ type RequestRepositories = {
   customRoles?: CustomRoleRepository;
   sales: SalesRepository;
 };
+
+const salesAnalyticsQuerySchema = z.object({
+  from: z.string().datetime(),
+  to: z.string().datetime(),
+  granularity: z.enum(['day', 'week', 'month', 'year']).default('day'),
+  search: z.string().trim().max(100).optional(),
+  category: z.string().trim().min(1).max(100).optional()
+}).strict().superRefine((query, context) => {
+  const from = Date.parse(query.from);
+  const to = Date.parse(query.to);
+  if (to <= from) {
+    context.addIssue({ code: 'custom', message: 'The report end date must be after its start date.', path: ['to'] });
+  } else if (to - from > 6 * 366 * 24 * 60 * 60 * 1000) {
+    context.addIssue({ code: 'custom', message: 'Analytics date ranges cannot exceed six years.', path: ['to'] });
+  }
+});
+const workspaceDraftKeySchema = z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,119}$/);
+const workspaceDraftSaveSchema = z.object({
+  payload: z.record(z.string(), z.unknown()),
+  expectedRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
+}).strict();
+const workspaceDraftDeleteSchema = z.object({
+  expectedRevision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
+}).strict();
 
 function getRequestRepositories(deps: AppDependencies, res: Response): RequestRepositories {
   const scoped = res.locals.repositories as PostgresBusinessRepositories | undefined;
@@ -1555,6 +1579,117 @@ export function createApp(deps: AppDependencies) {
     } catch (error) { next(error); }
   });
 
+  app.get('/api/v1/reports/analytics', requireAuthentication, requirePermission('sales:read'), async (req, res, next) => {
+    try {
+      const input = salesAnalyticsQuerySchema.parse(req.query);
+      const user = getAuthenticatedUser(req, res);
+      const branchId = res.locals.branchId as string;
+      const sales = getRequestRepositories(deps, res).sales;
+      if (!sales.getSalesAnalytics) {
+        res.status(501).json({ error: { code: 'POSTGRES_ANALYTICS_UNAVAILABLE', message: 'Product and trend analytics are unavailable in this runtime.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      const analytics = await sales.getSalesAnalytics(
+        user.businessId,
+        branchId,
+        input.from,
+        input.to,
+        input.granularity,
+        input.search,
+        input.category
+      );
+      const branchPerformance = await Promise.all(user.branchIds.map(async candidateBranchId => {
+        if (!await hasRequestPermission(deps, res, user, candidateBranchId, 'sales:read')) return null;
+        const branchSales = candidateBranchId === branchId
+          ? sales
+          : deps.postgresRepositoriesForRequest?.(user, candidateBranchId).sales;
+        if (!branchSales?.getFinancialSummary) return null;
+        const summary = await branchSales.getFinancialSummary(
+          user.businessId, candidateBranchId, input.from, input.to
+        );
+        return {
+          branchId: candidateBranchId,
+          branchName: summary.branchName,
+          netSalesMinor: summary.netSalesMinor,
+          transactionCount: summary.totalTransactions,
+          cashCollectedMinor: summary.cashCollectedMinor,
+          mpesaCollectedMinor: summary.mpesaCollectedMinor
+        };
+      }));
+      res.json({ data: { ...analytics, branchPerformance: branchPerformance.filter(item => item !== null) } });
+    } catch (error) { next(error); }
+  });
+
+  app.get('/api/v1/workspace-drafts/:key', requireAuthentication, async (req, res, next) => {
+    try {
+      const key = workspaceDraftKeySchema.parse(req.params.key);
+      const user = getAuthenticatedUser(req, res);
+      const branchId = res.locals.branchId as string;
+      const sales = getRequestRepositories(deps, res).sales;
+      if (!sales.getWorkspaceDraft) {
+        res.status(501).json({ error: { code: 'WORKSPACE_DRAFTS_UNAVAILABLE', message: 'Draft recovery is unavailable in this runtime.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      res.json({ data: await sales.getWorkspaceDraft(user.businessId, branchId, user.id, key) });
+    } catch (error) { next(error); }
+  });
+
+  app.put('/api/v1/workspace-drafts/:key', requireAuthentication, async (req, res, next) => {
+    try {
+      const key = workspaceDraftKeySchema.parse(req.params.key);
+      const input = workspaceDraftSaveSchema.parse(req.body);
+      if (Buffer.byteLength(JSON.stringify(input.payload), 'utf8') > 128 * 1024) {
+        res.status(413).json({ error: { code: 'WORKSPACE_DRAFT_TOO_LARGE', message: 'Drafts cannot exceed 128 KiB.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      const user = getAuthenticatedUser(req, res);
+      const branchId = res.locals.branchId as string;
+      const sales = getRequestRepositories(deps, res).sales;
+      if (!sales.saveWorkspaceDraft) {
+        res.status(501).json({ error: { code: 'WORKSPACE_DRAFTS_UNAVAILABLE', message: 'Draft recovery is unavailable in this runtime.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      const saved = await sales.saveWorkspaceDraft(
+        user.businessId, branchId, user.id, key, input.payload, input.expectedRevision
+      );
+      res.status(input.expectedRevision === 0 ? 201 : 200).json({ data: saved });
+    } catch (error) { next(error); }
+  });
+
+  app.delete('/api/v1/workspace-drafts/:key', requireAuthentication, async (req, res, next) => {
+    try {
+      const key = workspaceDraftKeySchema.parse(req.params.key);
+      const input = workspaceDraftDeleteSchema.parse(req.body);
+      const user = getAuthenticatedUser(req, res);
+      const branchId = res.locals.branchId as string;
+      const sales = getRequestRepositories(deps, res).sales;
+      if (!sales.deleteWorkspaceDraft) {
+        res.status(501).json({ error: { code: 'WORKSPACE_DRAFTS_UNAVAILABLE', message: 'Draft recovery is unavailable in this runtime.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      await sales.deleteWorkspaceDraft(
+        user.businessId, branchId, user.id, key, input.expectedRevision
+      );
+      res.status(204).end();
+    } catch (error) { next(error); }
+  });
+
+  app.get('/api/v1/reports/audit-logs', requireAuthentication, requirePermission('sales:read'), async (req, res, next) => {
+    try {
+      const user = getAuthenticatedUser(req, res);
+      const branchId = res.locals.branchId as string;
+      const dateFrom = z.string().datetime().parse(req.query.from);
+      const dateTo = z.string().datetime().parse(req.query.to);
+      const limit = z.coerce.number().int().min(1).max(500).default(100).parse(req.query.limit);
+      const sales = getRequestRepositories(deps, res).sales;
+      if (!sales.listAuditLogs) {
+        res.status(501).json({ error: { code: 'AUDIT_LOGS_UNAVAILABLE', message: 'Audit-log reporting is unavailable in this runtime.', request_id: randomUUID(), field_errors: [] } });
+        return;
+      }
+      res.json({ data: await sales.listAuditLogs(user.businessId, branchId, dateFrom, dateTo, limit) });
+    } catch (error) { next(error); }
+  });
+
   app.use((_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'The requested resource was not found.' } });
   });
@@ -1627,6 +1762,18 @@ export function createApp(deps: AppDependencies) {
     if (error instanceof HeldSaleOwnershipError) {
       res.status(403).json({
         error: { code: 'HELD_SALE_OWNERSHIP_FORBIDDEN', message: error.message, request_id: requestId, field_errors: [] }
+      });
+      return;
+    }
+    if (error instanceof WorkspaceDraftConflictError) {
+      res.status(409).json({
+        error: {
+          code: 'WORKSPACE_DRAFT_CONFLICT',
+          message: error.message,
+          request_id: requestId,
+          field_errors: [],
+          current_revision: error.currentRevision
+        }
       });
       return;
     }
@@ -1875,6 +2022,12 @@ export function createApp(deps: AppDependencies) {
           request_id: requestId,
           field_errors: []
         }
+      });
+      return;
+    }
+    if (error instanceof SaleCreditLimitExceededError) {
+      res.status(409).json({
+        error: { code: 'CUSTOMER_CREDIT_LIMIT_EXCEEDED', message: error.message, request_id: requestId, field_errors: [] }
       });
       return;
     }

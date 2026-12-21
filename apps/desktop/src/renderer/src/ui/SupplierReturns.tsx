@@ -1,12 +1,42 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { LocalReceiving, LocalSupplierReturn, LocalSupplierReturnSettlement } from '../../../preload/index.js';
+import { useWorkspaceDraft, WorkspaceDraftStatus } from './use-workspace-draft.js';
 
 type Props = {
+  draftKey: string;
   receivings: LocalReceiving[];
   supplierReturns: LocalSupplierReturn[];
   apiOnline: boolean;
   canReturn: boolean;
   onChanged: () => Promise<void>;
+};
+type SupplierReturnDraft = {
+  receivingId: string;
+  reason: string;
+  quantities: Record<string, string>;
+  pendingReturn: { fingerprint: string; key: string } | null;
+  settlementReturnId: string;
+  settlementAmount: string;
+  settlementMethod: LocalSupplierReturnSettlement['method'];
+  pendingSettlement: { fingerprint: string; key: string } | null;
+  historyId: string;
+  reversalId: string;
+  reversalReason: string;
+  pendingReversal: { fingerprint: string; key: string } | null;
+};
+const emptySupplierReturnDraft: SupplierReturnDraft = {
+  receivingId: '',
+  reason: '',
+  quantities: {},
+  pendingReturn: null,
+  settlementReturnId: '',
+  settlementAmount: '',
+  settlementMethod: 'supplier_credit',
+  pendingSettlement: null,
+  historyId: '',
+  reversalId: '',
+  reversalReason: '',
+  pendingReversal: null
 };
 
 function formatKes(minorUnits: number): string {
@@ -21,7 +51,7 @@ function parseMinorUnits(value: string): number | null {
   return Number.isSafeInteger(amount) ? amount : null;
 }
 
-export default function SupplierReturns({ receivings, supplierReturns, apiOnline, canReturn, onChanged }: Props) {
+export default function SupplierReturns({ draftKey, receivings, supplierReturns, apiOnline, canReturn, onChanged }: Props) {
   const [receivingId, setReceivingId] = useState('');
   const [reason, setReason] = useState('');
   const [quantities, setQuantities] = useState<Record<string, string>>({});
@@ -40,6 +70,49 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
   const [reversalReason, setReversalReason] = useState('');
   const [pendingReversal, setPendingReversal] = useState<{ fingerprint: string; key: string } | null>(null);
   const [message, setMessage] = useState('');
+  const draft = useWorkspaceDraft<SupplierReturnDraft>(draftKey, emptySupplierReturnDraft, apiOnline);
+  const [hydratedDraft, setHydratedDraft] = useState('');
+  const loadKey = `${draftKey}:${draft.loadVersion}`;
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft === loadKey) return;
+    setReceivingId(draft.value.receivingId);
+    setReason(draft.value.reason);
+    setQuantities(draft.value.quantities);
+    setPendingReturn(draft.value.pendingReturn);
+    setSettlementReturnId(draft.value.settlementReturnId);
+    setSettlementAmount(draft.value.settlementAmount);
+    setSettlementMethod(draft.value.settlementMethod);
+    setPendingSettlement(draft.value.pendingSettlement);
+    setHistoryId(draft.value.historyId);
+    setReversalId(draft.value.reversalId);
+    setReversalReason(draft.value.reversalReason);
+    setPendingReversal(draft.value.pendingReversal);
+    setHydratedDraft(loadKey);
+  }, [draft.ready, draft.value, hydratedDraft, loadKey]);
+
+  useEffect(() => {
+    if (!draft.ready || hydratedDraft !== loadKey) return;
+    draft.setValue(current => ({
+      ...current,
+      receivingId,
+      reason,
+      quantities,
+      pendingReturn,
+      settlementReturnId,
+      settlementAmount,
+      settlementMethod,
+      pendingSettlement,
+      historyId,
+      reversalId,
+      reversalReason,
+      pendingReversal
+    }));
+  }, [
+    draft.ready, draft.setValue, historyId, hydratedDraft, loadKey, pendingReversal,
+    pendingReturn, pendingSettlement, quantities, reason, receivingId, reversalId,
+    reversalReason, settlementAmount, settlementMethod, settlementReturnId
+  ]);
 
   const returnableReceivings = useMemo(() => receivings.filter(receiving =>
     receiving.lines.some(line => line.quantity > line.returnedQuantity)
@@ -82,16 +155,37 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
     const idempotencyKey = pendingReturn?.fingerprint === fingerprint
       ? pendingReturn.key
       : crypto.randomUUID();
-    setPendingReturn({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingReturn(pending);
     setSaving(true);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        receivingId: selectedReceiving.id,
+        reason: reason.trim(),
+        quantities,
+        pendingReturn: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('The return was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.createSupplierReturn({ ...submission, idempotencyKey });
       setPendingReturn(null);
       setReceivingId('');
       setReason('');
       setQuantities({});
-      setMessage('Supplier return recorded and branch stock reduced.');
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        receivingId: '',
+        reason: '',
+        quantities: {},
+        pendingReturn: null
+      });
+      setMessage(clearedDraft
+        ? 'Supplier return recorded and branch stock reduced.'
+        : 'Supplier return recorded and branch stock reduced, but its saved draft could not be cleared.');
       await onChanged();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The supplier return could not be recorded.');
@@ -139,10 +233,22 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
     const idempotencyKey = pendingSettlement?.fingerprint === fingerprint
       ? pendingSettlement.key
       : crypto.randomUUID();
-    setPendingSettlement({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingSettlement(pending);
     setSettlingId(record.id);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        settlementReturnId: record.id,
+        settlementAmount,
+        settlementMethod,
+        pendingSettlement: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Settlement was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.settleSupplierReturn(record.id, {
         method: settlementMethod,
         amountMinor,
@@ -151,7 +257,15 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
       setSettlementReturnId('');
       setSettlementAmount('');
       setPendingSettlement(null);
-      setMessage(`Settlement recorded for ${record.returnNumber}.`);
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        settlementReturnId: '',
+        settlementAmount: '',
+        pendingSettlement: null
+      });
+      setMessage(clearedDraft
+        ? `Settlement recorded for ${record.returnNumber}.`
+        : `Settlement recorded for ${record.returnNumber}, but its saved draft could not be cleared.`);
       await Promise.all([onChanged(), loadSettlementHistory(record)]);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The supplier-return settlement could not be recorded.');
@@ -169,10 +283,21 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
     const idempotencyKey = pendingReversal?.fingerprint === fingerprint
       ? pendingReversal.key
       : crypto.randomUUID();
-    setPendingReversal({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingReversal(pending);
     setReversalId(settlement.id);
     setMessage('');
     try {
+      const saved = await draft.flush({
+        ...draft.value,
+        reversalId: settlement.id,
+        reversalReason,
+        pendingReversal: pending
+      });
+      if (!draft.ready || !saved) {
+        setMessage('Reversal was not submitted because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.reverseSupplierReturnSettlement(settlement.id, {
         reason: reversalReason.trim(),
         idempotencyKey
@@ -180,7 +305,15 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
       setReversalReason('');
       setReversalId('');
       setPendingReversal(null);
-      setMessage('A compensating settlement reversal was recorded.');
+      const clearedDraft = await draft.flush({
+        ...draft.value,
+        reversalId: '',
+        reversalReason: '',
+        pendingReversal: null
+      });
+      setMessage(clearedDraft
+        ? 'A compensating settlement reversal was recorded.'
+        : 'A compensating settlement reversal was recorded, but its saved draft could not be cleared.');
       await Promise.all([onChanged(), loadSettlementHistory(record)]);
     } catch (error) {
       setReversalId('');
@@ -189,6 +322,13 @@ export default function SupplierReturns({ receivings, supplierReturns, apiOnline
   }
 
   return <section className="workspace-grid supplier-returns-grid">
+    <WorkspaceDraftStatus
+      status={draft.status}
+      lastSavedAt={draft.lastSavedAt}
+      error={draft.error}
+      onRetry={() => void draft.retry()}
+      onReload={() => void draft.reload()}
+    />
     <article className="panel product-panel">
       <div className="panel-heading">
         <div><p className="panel-eyebrow">GOODS RETURNED</p><h2>Record supplier return</h2><p className="panel-description">Returns must reference the original delivery and cannot exceed its remaining quantities.</p></div>

@@ -16,6 +16,7 @@ import {
   RegisterShiftClosedError,
   RegisterShiftRequiredError,
   SaleAmountError,
+  SaleCreditLimitExceededError,
   SaleCustomerNotFoundError,
   SaleIdempotencyConflictError,
   SaleInsufficientStockError,
@@ -34,6 +35,10 @@ import {
   type PaymentReversalCommand,
   type CustomerRepaymentCommand,
   type FinancialSummary,
+  type ProductPerformance,
+  type AnalyticsCategoryPerformance,
+  type AnalyticsGranularity,
+  type SalesAnalytics,
   type TaxClassRecord,
   type TaxClassInput,
   type HeldSaleRecord,
@@ -48,7 +53,9 @@ import {
   type SaleRefundRecord,
   type SalesRepository,
   type TaxPolicy,
-  type TaxPolicyInput
+  type TaxPolicyInput,
+  type WorkspaceDraftSnapshot,
+  WorkspaceDraftConflictError
 } from './sales.js';
 
 interface TaxPolicyRow extends QueryResultRow {
@@ -183,9 +190,15 @@ interface ProductSaleRow extends QueryResultRow {
   id: string;
   name: string;
   sku: string | null;
+  category_name: string | null;
   price_minor: string;
   currency: string;
 }
+
+type CheckoutSaleLine = SaleRecord['lines'][number] & {
+  unitCostMinor: string | null;
+  categoryName: string | null;
+};
 
 interface TaxClassRow extends QueryResultRow {
   id: string;
@@ -220,10 +233,24 @@ function toMinor(value: string | number | null): number {
   return amount;
 }
 
+function toSignedMinor(value: string | number | null): number {
+  const amount = Number(value ?? 0);
+  if (!Number.isSafeInteger(amount)) throw new SaleAmountError();
+  return amount;
+}
+
 function toQuantity(value: string | number): number {
   const quantity = Number(value);
   if (!Number.isFinite(quantity) || Math.abs(quantity) > 1_000_000) {
     throw new Error('PostgreSQL returned an inventory quantity outside the supported range.');
+  }
+  return quantity;
+}
+
+function toAnalyticsQuantity(value: string | number): number {
+  const quantity = Number(value);
+  if (!Number.isSafeInteger(quantity) || quantity < 0) {
+    throw new Error('PostgreSQL returned an analytics quantity outside the supported integer range.');
   }
   return quantity;
 }
@@ -786,7 +813,7 @@ export class PostgresSalesRepository implements SalesRepository {
           command.customerId ?? held?.customer_id ?? undefined
         );
 
-        const lines: SaleRecord['lines'] = [];
+        const lines: CheckoutSaleLine[] = [];
         let subtotalMinor = 0;
         let taxMinor = 0;
         let totalMinor = 0;
@@ -828,10 +855,17 @@ export class PostgresSalesRepository implements SalesRepository {
           taxMinor += lineTaxMinor;
           totalMinor += lineTotalMinor;
           lineDiscountMinor += discountMinor;
+          const inventoryCost = await client.query<{ average_unit_cost_minor: string | null }>(`
+            SELECT average_unit_cost_minor::text
+            FROM ${this.schema}.inventory_balances
+            WHERE business_id = $1 AND branch_id = $2 AND product_id = $3
+            FOR UPDATE
+          `, [command.businessId, command.branchId, product.id]);
           lines.push({
             productId: product.id,
             productName: product.name,
             ...(product.sku ? { sku: product.sku } : {}),
+            categoryName: product.categoryName,
             quantity: inputLine.quantity,
             unitPriceMinor: product.priceMinor,
             subtotalMinor: lineSubtotalMinor,
@@ -839,6 +873,7 @@ export class PostgresSalesRepository implements SalesRepository {
             totalMinor: lineTotalMinor,
             returnedQuantity: 0,
             refundedMinor: 0,
+            unitCostMinor: inventoryCost.rows[0]?.average_unit_cost_minor ?? null,
             lineDiscountMinor: discountMinor,
             ...(inputLine.discount ? { discountSnapshot: { ...inputLine.discount } } : {}),
             ...(taxClass ? {
@@ -930,7 +965,7 @@ export class PostgresSalesRepository implements SalesRepository {
             `, [command.businessId, command.branchId, customer!.id]);
             const currentBalance = toMinor(balanceRow.rows[0]?.balance_minor ?? '0');
             if (creditLimit === 0 || currentBalance + creditMinor > creditLimit) {
-              throw new SaleAmountError();
+              throw new SaleCreditLimitExceededError();
             }
           }
           paymentStatus = outstandingMinor === 0
@@ -1105,9 +1140,10 @@ export class PostgresSalesRepository implements SalesRepository {
               business_id, branch_id, sale_id, product_id, product_name, sku,
               quantity, returned_quantity, unit_price_minor, subtotal_minor,
               tax_minor, total_minor, refunded_minor, line_discount_minor,
-              discount_snapshot, tax_class_id, tax_class_snapshot
+              discount_snapshot, tax_class_id, tax_class_snapshot, unit_cost_minor,
+              category_name
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, 0,
-                      $12, $13::jsonb, $14, $15::jsonb)
+                      $12, $13::jsonb, $14, $15::jsonb, $16, $17)
           `, [
             command.businessId, command.branchId, saleId, line.productId,
             line.productName, line.sku ?? null, line.quantity, line.unitPriceMinor,
@@ -1115,7 +1151,9 @@ export class PostgresSalesRepository implements SalesRepository {
             line.lineDiscountMinor ?? 0,
             line.discountSnapshot ? JSON.stringify(line.discountSnapshot) : null,
             line.taxClassId ?? null,
-            line.taxClassSnapshot ? JSON.stringify(line.taxClassSnapshot) : null
+            line.taxClassSnapshot ? JSON.stringify(line.taxClassSnapshot) : null,
+            line.unitCostMinor,
+            line.categoryName
           ]);
         }
         const payments: SalePayment[] = [];
@@ -1204,7 +1242,7 @@ export class PostgresSalesRepository implements SalesRepository {
         }
         await this.writeAudit(client, 'sales.sale_completed', saleId);
         return {
-          sale: await this.toSale(client, saleRow, lines),
+          sale: await this.toSale(client, saleRow),
           payment: payments[0] ?? (() => { throw new Error('The sale did not produce a payment allocation.'); })(),
           payments,
           movements
@@ -1428,18 +1466,24 @@ export class PostgresSalesRepository implements SalesRepository {
         (saleLines.get(line.product_id)?.returned_quantity ?? line.returned_quantity) >= line.quantity
       ) ? 'refunded' : 'partially_refunded';
       const newPaidMinor = Math.max(0, toMinor(sale.paid_minor) - cashRefundMinor);
+      const newCreditMinor = Math.max(0, toMinor(sale.credit_minor) - totalRefundMinor);
       const newOutstandingMinor = Math.max(
         0,
-        toMinor(sale.total_minor) - newRefundedMinor - newPaidMinor - toMinor(sale.credit_minor)
+        toMinor(sale.total_minor) - newRefundedMinor - newPaidMinor - newCreditMinor
       );
+      const newPaymentStatus = status === 'refunded'
+        ? 'completed'
+        : newOutstandingMinor === 0
+          ? (newCreditMinor > 0 ? 'credit' : 'completed')
+          : (newPaidMinor > 0 || newCreditMinor > 0 ? 'partial' : 'pending');
       await client.query(`
         UPDATE ${this.schema}.sales
         SET status = $4, refunded_minor = $5, paid_minor = $6,
-            outstanding_minor = $7
+            credit_minor = $7, outstanding_minor = $8, payment_status = $9
         WHERE business_id = $1 AND branch_id = $2 AND id = $3
       `, [
         command.businessId, command.branchId, sale.id, status, newRefundedMinor,
-        newPaidMinor, newOutstandingMinor
+        newPaidMinor, newCreditMinor, newOutstandingMinor, newPaymentStatus
       ]);
       const shiftUpdate = await client.query(`
         UPDATE ${this.schema}.register_shifts
@@ -1738,6 +1782,51 @@ export class PostgresSalesRepository implements SalesRepository {
     });
   }
 
+  async listAuditLogs(
+    businessId: string,
+    branchId: string,
+    dateFrom: string,
+    dateTo: string,
+    limit: number
+  ): Promise<Array<{
+    id: string;
+    actorId: string;
+    action: string;
+    entityType: string;
+    entityId: string;
+    outcome: string;
+    createdAt: string;
+  }>> {
+    this.assertScope(businessId, branchId);
+    await this.assertPermission('sales:read');
+    const result = await this.withTransaction(async client => client.query<{
+      id: string;
+      actor_id: string;
+      action: string;
+      entity_type: string;
+      entity_id: string | null;
+      outcome: string;
+      created_at: Date;
+    }>(`
+      SELECT id, actor_id, action, entity_type, entity_id, outcome, created_at
+      FROM ${this.schema}.audit_logs
+      WHERE business_id = $1 AND branch_id = $2
+        AND created_at >= $3::timestamptz
+        AND created_at < $4::timestamptz
+      ORDER BY created_at DESC
+      LIMIT $5
+    `, [businessId, branchId, dateFrom, dateTo, limit]));
+    return result.rows.map(row => ({
+      id: row.id,
+      actorId: row.actor_id,
+      action: row.action,
+      entityType: row.entity_type,
+      entityId: row.entity_id ?? '',
+      outcome: row.outcome,
+      createdAt: row.created_at.toISOString()
+    }));
+  }
+
   async getFinancialSummary(
     businessId: string,
     branchId: string,
@@ -1750,46 +1839,699 @@ export class PostgresSalesRepository implements SalesRepository {
       const result = await client.query<{
         total_sales: string; confirmed_sales: string; refunds: string;
         discounts: string; tax: string; cash: string; non_cash: string;
-        outstanding: string; pending: string;
+        mpesa: string; credit_sales: string; repayments: string;
+        outstanding: string; pending: string; failed: string;
+        total_transactions: string; items_sold: string; refunded_transactions: string;
+        branch_name: string;
       }>(`
         SELECT
+          count(*)::text AS total_transactions,
+          (SELECT name FROM ${this.schema}.branches
+            WHERE business_id = $1 AND id = $2) AS branch_name,
+          COALESCE((SELECT sum(line.quantity)::text FROM ${this.schema}.sale_lines line
+            WHERE line.business_id = $1 AND line.branch_id = $2
+              AND EXISTS (SELECT 1 FROM ${this.schema}.sales sale
+                WHERE sale.id = line.sale_id AND sale.business_id = $1 AND sale.branch_id = $2
+                  AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz)), '0') AS items_sold,
           COALESCE(sum(total_minor), 0)::text AS total_sales,
           COALESCE(sum(total_minor - refunded_minor), 0)::text AS confirmed_sales,
           COALESCE((SELECT sum(total_refund_minor) FROM ${this.schema}.sale_refunds
             WHERE business_id = $1 AND branch_id = $2 AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS refunds,
           COALESCE(sum(discount_minor), 0)::text AS discounts,
           COALESCE(sum(tax_minor), 0)::text AS tax,
-          COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
+          (COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
             WHERE business_id = $1 AND branch_id = $2 AND tender = 'cash' AND status = 'confirmed'
-              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS cash,
-          COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)
+            - COALESCE((SELECT sum(reversal.amount_minor)
+              FROM ${this.schema}.payment_reversals reversal
+              JOIN ${this.schema}.sale_payments payment
+                ON payment.business_id = reversal.business_id AND payment.branch_id = reversal.branch_id
+               AND payment.id = reversal.payment_id
+              WHERE reversal.business_id = $1 AND reversal.branch_id = $2
+                AND payment.tender = 'cash' AND reversal.status = 'confirmed'
+                AND reversal.created_at >= $3::timestamptz AND reversal.created_at < $4::timestamptz), 0))::text AS cash,
+          (COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
             WHERE business_id = $1 AND branch_id = $2 AND tender IN ('mpesa','card','bank') AND status = 'confirmed'
-              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS non_cash,
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)
+            - COALESCE((SELECT sum(reversal.amount_minor)
+              FROM ${this.schema}.payment_reversals reversal
+              JOIN ${this.schema}.sale_payments payment
+                ON payment.business_id = reversal.business_id AND payment.branch_id = reversal.branch_id
+               AND payment.id = reversal.payment_id
+              WHERE reversal.business_id = $1 AND reversal.branch_id = $2
+                AND payment.tender IN ('mpesa','card','bank') AND reversal.status = 'confirmed'
+                AND reversal.created_at >= $3::timestamptz AND reversal.created_at < $4::timestamptz), 0))::text AS non_cash,
+          (COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
+            WHERE business_id = $1 AND branch_id = $2 AND tender = 'mpesa' AND status = 'confirmed'
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)
+            - COALESCE((SELECT sum(reversal.amount_minor)
+              FROM ${this.schema}.payment_reversals reversal
+              JOIN ${this.schema}.sale_payments payment
+                ON payment.business_id = reversal.business_id AND payment.branch_id = reversal.branch_id
+               AND payment.id = reversal.payment_id
+              WHERE reversal.business_id = $1 AND reversal.branch_id = $2
+                AND payment.tender = 'mpesa' AND reversal.status = 'confirmed'
+                AND reversal.created_at >= $3::timestamptz AND reversal.created_at < $4::timestamptz), 0))::text AS mpesa,
+          COALESCE(sum(credit_minor), 0)::text AS credit_sales,
+          COALESCE((SELECT sum(credit_minor) FROM ${this.schema}.customer_account_movements
+            WHERE business_id = $1 AND branch_id = $2 AND movement_type = 'payment'
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS repayments,
           COALESCE((SELECT sum(balance_minor) FROM ${this.schema}.customer_account_balances
             WHERE business_id = $1 AND branch_id = $2), 0)::text AS outstanding,
           COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
             WHERE business_id = $1 AND branch_id = $2 AND status = 'pending'
               AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS pending
+          , COALESCE((SELECT sum(allocation_minor) FROM ${this.schema}.sale_payments
+            WHERE business_id = $1 AND branch_id = $2 AND status = 'failed'
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS failed
+          , COALESCE((SELECT count(*) FROM ${this.schema}.sale_refunds
+            WHERE business_id = $1 AND branch_id = $2
+              AND created_at >= $3::timestamptz AND created_at < $4::timestamptz), 0)::text AS refunded_transactions
         FROM ${this.schema}.sales
         WHERE business_id = $1 AND branch_id = $2
           AND created_at >= $3::timestamptz AND created_at < $4::timestamptz
       `, [businessId, branchId, dateFrom, dateTo]);
       const row = result.rows[0];
+      const totalTransactions = Number(row?.total_transactions ?? '0');
+      const totalSalesMinor = toMinor(row?.total_sales ?? '0');
       return {
         businessId,
         branchId,
+        branchName: row?.branch_name ?? branchId,
         dateFrom,
         dateTo,
-        totalSalesMinor: toMinor(row?.total_sales ?? '0'),
+        totalTransactions,
+        averageTransactionMinor: totalTransactions > 0
+          ? Math.round(totalSalesMinor / totalTransactions)
+          : 0,
+        itemsSold: Number(row?.items_sold ?? '0'),
+        refundedTransactions: Number(row?.refunded_transactions ?? '0'),
+        grossSalesMinor: totalSalesMinor + toMinor(row?.discounts ?? '0'),
+        totalSalesMinor,
         confirmedSalesMinor: toMinor(row?.confirmed_sales ?? '0'),
         refundsMinor: toMinor(row?.refunds ?? '0'),
         netSalesMinor: toMinor(row?.total_sales ?? '0') - toMinor(row?.refunds ?? '0'),
         discountsMinor: toMinor(row?.discounts ?? '0'),
         taxMinor: toMinor(row?.tax ?? '0'),
-        cashCollectedMinor: toMinor(row?.cash ?? '0'),
-        nonCashCollectedMinor: toMinor(row?.non_cash ?? '0'),
+        cashCollectedMinor: toSignedMinor(row?.cash ?? '0'),
+        nonCashCollectedMinor: toSignedMinor(row?.non_cash ?? '0'),
+        mpesaCollectedMinor: toSignedMinor(row?.mpesa ?? '0'),
+        creditSalesMinor: toMinor(row?.credit_sales ?? '0'),
+        customerRepaymentsMinor: toMinor(row?.repayments ?? '0'),
         outstandingCustomerMinor: toMinor(row?.outstanding ?? '0'),
-        pendingPaymentMinor: toMinor(row?.pending ?? '0')
+        pendingPaymentMinor: toMinor(row?.pending ?? '0'),
+        failedPaymentMinor: toMinor(row?.failed ?? '0'),
+        inventoryMetricsAvailable: false,
+        purchasingMetricsAvailable: false
+      };
+    });
+  }
+
+  async getWorkspaceDraft(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string
+  ): Promise<WorkspaceDraftSnapshot | null> {
+    this.assertScope(businessId, branchId);
+    this.assertActor(actorId);
+    if (!/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key)) throw new Error('Invalid workspace draft key.');
+    return this.withTransaction(async client => {
+      const result = await client.query<{
+        payload: Record<string, unknown>;
+        revision: string;
+        updated_at: Date | string;
+      }>(`
+        SELECT payload, revision::text, updated_at
+        FROM ${this.schema}.workspace_drafts
+        WHERE business_id = $1 AND branch_id = $2 AND user_id = $3 AND draft_key = $4
+      `, [businessId, branchId, actorId, key]);
+      const row = result.rows[0];
+      return row ? {
+        key,
+        payload: row.payload,
+        revision: Number(row.revision),
+        updatedAt: toIsoString(row.updated_at)
+      } : null;
+    });
+  }
+
+  async saveWorkspaceDraft(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string,
+    payload: Record<string, unknown>,
+    expectedRevision: number
+  ): Promise<WorkspaceDraftSnapshot> {
+    this.assertScope(businessId, branchId);
+    this.assertActor(actorId);
+    if (!/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key) ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new Error('Invalid workspace draft save request.');
+    }
+    return this.withTransaction(async client => {
+      const inserted = await client.query<{
+        revision: string;
+        updated_at: Date | string;
+      }>(`
+        INSERT INTO ${this.schema}.workspace_drafts (
+          business_id, branch_id, user_id, draft_key, payload, revision, updated_at
+        ) VALUES ($1, $2, $3, $4, $5::jsonb, 1, now())
+        ON CONFLICT (business_id, branch_id, user_id, draft_key) DO NOTHING
+        RETURNING revision::text, updated_at
+      `, [businessId, branchId, actorId, key, JSON.stringify(payload)]);
+      let row = inserted.rows[0];
+      if (!row && expectedRevision > 0) {
+        const updated = await client.query<{
+          revision: string;
+          updated_at: Date | string;
+        }>(`
+          UPDATE ${this.schema}.workspace_drafts
+          SET payload = $5::jsonb, revision = revision + 1, updated_at = now()
+          WHERE business_id = $1 AND branch_id = $2 AND user_id = $3
+            AND draft_key = $4 AND revision = $6
+          RETURNING revision::text, updated_at
+        `, [businessId, branchId, actorId, key, JSON.stringify(payload), expectedRevision]);
+        row = updated.rows[0];
+      }
+      if (!row) {
+        const current = await client.query<{ revision: string }>(`
+          SELECT revision::text
+          FROM ${this.schema}.workspace_drafts
+          WHERE business_id = $1 AND branch_id = $2 AND user_id = $3 AND draft_key = $4
+        `, [businessId, branchId, actorId, key]);
+        throw new WorkspaceDraftConflictError(
+          current.rows[0] ? Number(current.rows[0].revision) : null
+        );
+      }
+      return {
+        key,
+        payload,
+        revision: Number(row.revision),
+        updatedAt: toIsoString(row.updated_at)
+      };
+    });
+  }
+
+  async deleteWorkspaceDraft(
+    businessId: string,
+    branchId: string,
+    actorId: string,
+    key: string,
+    expectedRevision: number
+  ): Promise<void> {
+    this.assertScope(businessId, branchId);
+    this.assertActor(actorId);
+    if (!/^[a-z0-9][a-z0-9._:-]{0,119}$/.test(key) ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+      throw new Error('Invalid workspace draft delete request.');
+    }
+    await this.withTransaction(async client => {
+      const deleted = await client.query(`
+        DELETE FROM ${this.schema}.workspace_drafts
+        WHERE business_id = $1 AND branch_id = $2 AND user_id = $3
+          AND draft_key = $4 AND revision = $5
+        RETURNING revision
+      `, [businessId, branchId, actorId, key, expectedRevision]);
+      if (deleted.rowCount) return;
+      const current = await client.query<{ revision: string }>(`
+        SELECT revision::text
+        FROM ${this.schema}.workspace_drafts
+        WHERE business_id = $1 AND branch_id = $2 AND user_id = $3 AND draft_key = $4
+      `, [businessId, branchId, actorId, key]);
+      if (current.rows[0]) {
+        throw new WorkspaceDraftConflictError(Number(current.rows[0].revision));
+      }
+    });
+  }
+
+  async getSalesAnalytics(
+    businessId: string,
+    branchId: string,
+    dateFrom: string,
+    dateTo: string,
+    granularity: AnalyticsGranularity,
+    search?: string,
+    categoryName?: string
+  ): Promise<SalesAnalytics> {
+    this.assertScope(businessId, branchId);
+    await this.assertPermission('sales:read');
+    const start = new Date(dateFrom);
+    const end = new Date(dateTo);
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) {
+      throw new SaleAmountError();
+    }
+    const previousStart = new Date(start.getTime() - (end.getTime() - start.getTime())).toISOString();
+    return this.withTransaction(async client => {
+      const branchResult = await client.query<{ name: string }>(`
+        SELECT name
+        FROM ${this.schema}.branches
+        WHERE business_id = $1 AND id = $2
+      `, [businessId, branchId]);
+      const branchName = branchResult.rows[0]?.name;
+      if (!branchName) throw new BranchAccessError();
+
+      const productResult = await client.query<{
+        product_id: string;
+        name: string;
+        sku: string | null;
+        category_name: string | null;
+        quantity_sold: string;
+        quantity_returned: string;
+        gross_sales: string;
+        discounts: string;
+        refunds: string;
+        net_sales: string;
+        average_price: string | null;
+        gross_margin: string | null;
+        performance: ProductPerformance['performance'];
+      }>(`
+        WITH sale_line_base AS (
+          SELECT line.*,
+                 sale.sale_discount_minor,
+                 sale.sale_discount_minor::numeric * line.subtotal_minor
+                   / NULLIF(sum(line.subtotal_minor) OVER (
+                     PARTITION BY sale.business_id, sale.branch_id, sale.id
+                   ), 0) AS sale_discount_exact,
+                 sale.business_id AS sale_business_id,
+                   sale.branch_id AS sale_branch_id
+          FROM ${this.schema}.sales sale
+          JOIN ${this.schema}.sale_lines line
+            ON line.business_id = sale.business_id
+           AND line.branch_id = sale.branch_id
+           AND line.sale_id = sale.id
+          WHERE sale.business_id = $1 AND sale.branch_id = $2
+            AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz
+        ),
+        sale_line_fractions AS (
+          SELECT sale_line_base.*,
+                 floor(sale_discount_exact)::bigint AS sale_discount_floor,
+                 sale_discount_exact - floor(sale_discount_exact) AS sale_discount_fraction,
+                 sale_discount_minor - sum(floor(sale_discount_exact)) OVER (
+                   PARTITION BY sale_business_id, sale_branch_id, sale_id
+                 ) AS sale_discount_remainder
+          FROM sale_line_base
+        ),
+        sale_line_context AS (
+          SELECT sale_line_fractions.*,
+                 sale_discount_floor + CASE WHEN row_number() OVER (
+                   PARTITION BY sale_business_id, sale_branch_id, sale_id
+                   ORDER BY sale_discount_fraction DESC, product_id
+                 ) <= sale_discount_remainder THEN 1 ELSE 0 END AS allocated_sale_discount
+          FROM sale_line_fractions
+        ),
+        product_sales AS (
+          SELECT line.product_id,
+                 sum(line.quantity)::text AS quantity_sold,
+                 sum(line.total_minor + line.line_discount_minor)::text AS gross_sales,
+                 sum(line.line_discount_minor)::text AS line_discounts,
+                 sum(line.allocated_sale_discount)::text AS sale_discounts,
+                 sum(line.subtotal_minor)::text AS subtotal_sales,
+                 sum(COALESCE(line.unit_cost_minor, 0) * line.quantity)::text AS cost_of_sales,
+                 count(*) FILTER (WHERE line.unit_cost_minor IS NULL)::text AS missing_cost_lines,
+                 bool_or(line.sale_discount_minor > 0) AS has_sale_discount
+          FROM sale_line_context line
+          GROUP BY line.product_id
+        ),
+        product_returns AS (
+          SELECT refund_line.product_id,
+                 sum(refund_line.quantity)::text AS quantity_returned,
+                 sum(refund_line.amount_minor)::text AS refunds,
+                 sum(round(refund_line.amount_minor::numeric * sale_line.subtotal_minor
+                   / NULLIF(sale_line.total_minor, 0)))::text AS pretax_refunds,
+                 sum(COALESCE(sale_line.unit_cost_minor, 0) * refund_line.quantity)::text AS returned_cost,
+                 count(*) FILTER (WHERE sale_line.unit_cost_minor IS NULL)::text AS missing_cost_lines
+          FROM ${this.schema}.sale_refunds refund
+          JOIN ${this.schema}.sale_refund_lines refund_line
+            ON refund_line.business_id = refund.business_id
+           AND refund_line.branch_id = refund.branch_id
+           AND refund_line.refund_id = refund.id
+          JOIN ${this.schema}.sales sale
+            ON sale.business_id = refund.business_id
+           AND sale.branch_id = refund.branch_id
+           AND sale.id = refund.sale_id
+          JOIN ${this.schema}.sale_lines sale_line
+            ON sale_line.business_id = sale.business_id
+           AND sale_line.branch_id = sale.branch_id
+           AND sale_line.sale_id = sale.id
+           AND sale_line.product_id = refund_line.product_id
+          WHERE refund.business_id = $1 AND refund.branch_id = $2
+            AND refund.created_at >= $3::timestamptz AND refund.created_at < $4::timestamptz
+          GROUP BY refund_line.product_id
+        ),
+        totals AS (
+          SELECT product.id AS product_id, product.name, product.sku, product.category_name,
+                 COALESCE(sales.quantity_sold, '0')::numeric AS quantity_sold,
+                 COALESCE(returns.quantity_returned, '0')::numeric AS quantity_returned,
+                 COALESCE(sales.gross_sales, '0')::numeric AS gross_sales,
+                 COALESCE(sales.line_discounts, '0')::numeric AS line_discounts,
+                 COALESCE(sales.sale_discounts, '0')::numeric AS sale_discounts,
+                 COALESCE(sales.line_discounts, '0')::numeric
+                   + COALESCE(sales.sale_discounts, '0')::numeric AS discounts,
+                 COALESCE(returns.refunds, '0')::numeric AS refunds,
+                 COALESCE(sales.gross_sales, '0')::numeric
+                   - COALESCE(sales.line_discounts, '0')::numeric
+                   - COALESCE(sales.sale_discounts, '0')::numeric
+                   - COALESCE(returns.refunds, '0')::numeric AS net_sales,
+                 CASE WHEN COALESCE(sales.quantity_sold, '0')::numeric > 0
+                   THEN round((COALESCE(sales.gross_sales, '0')::numeric
+                     - COALESCE(sales.line_discounts, '0')::numeric
+                     - COALESCE(sales.sale_discounts, '0')::numeric)
+                     / sales.quantity_sold::numeric)
+                   ELSE NULL
+                 END AS average_price,
+                 CASE
+                   WHEN COALESCE(sales.quantity_sold, '0')::numeric = 0
+                     AND COALESCE(returns.quantity_returned, '0')::numeric = 0 THEN NULL
+                   WHEN COALESCE(sales.missing_cost_lines, '0')::integer > 0
+                     OR COALESCE(returns.missing_cost_lines, '0')::integer > 0
+                     OR COALESCE(sales.has_sale_discount, false) THEN NULL
+                   ELSE round(
+                     COALESCE(sales.subtotal_sales, '0')::numeric
+                     - COALESCE(returns.pretax_refunds, '0')::numeric
+                     - COALESCE(sales.cost_of_sales, '0')::numeric
+                     + COALESCE(returns.returned_cost, '0')::numeric
+                   )
+                 END AS gross_margin
+          FROM ${this.schema}.products product
+          LEFT JOIN product_sales sales ON sales.product_id = product.id
+          LEFT JOIN product_returns returns ON returns.product_id = product.id
+          WHERE product.business_id = $1
+            AND ($5::text IS NULL OR product.name ILIKE '%' || $5 || '%'
+              OR COALESCE(product.sku, '') ILIKE '%' || $5 || '%')
+            AND ($6::text IS NULL OR product.category_name = $6)
+        ),
+        ranked AS (
+          SELECT product_id,
+                 percent_rank() OVER (ORDER BY (quantity_sold - quantity_returned) DESC) AS quantity_rank
+          FROM totals
+          WHERE quantity_sold > 0
+        )
+        SELECT totals.product_id, totals.name, totals.sku, totals.category_name,
+               totals.quantity_sold::text, totals.quantity_returned::text,
+               totals.gross_sales::text, totals.discounts::text,
+               totals.refunds::text, totals.net_sales::text,
+               totals.average_price::text, totals.gross_margin::text,
+               CASE WHEN totals.quantity_sold = 0 THEN 'no_sales'
+                    WHEN ranked.quantity_rank <= 0.25 THEN 'high'
+                    WHEN ranked.quantity_rank >= 0.75 THEN 'low'
+                    ELSE 'moderate' END AS performance
+        FROM totals
+        LEFT JOIN ranked ON ranked.product_id = totals.product_id
+        ORDER BY (totals.quantity_sold - totals.quantity_returned) DESC,
+                 totals.net_sales DESC, lower(totals.name)
+      `, [businessId, branchId, dateFrom, dateTo, search?.trim() || null, categoryName || null]);
+
+      const categoriesResult = await client.query<{
+        category_name: string;
+        product_count: string;
+        quantity_sold: string;
+        quantity_returned: string;
+        gross_sales: string;
+        discounts: string;
+        refunds: string;
+      }>(`
+        WITH sale_line_base AS (
+          SELECT line.*,
+                 sale.sale_discount_minor,
+                 sale.sale_discount_minor::numeric * line.subtotal_minor
+                   / NULLIF(sum(line.subtotal_minor) OVER (
+                     PARTITION BY sale.business_id, sale.branch_id, sale.id
+                   ), 0) AS sale_discount_exact,
+                 sale.business_id AS sale_business_id,
+                   sale.branch_id AS sale_branch_id
+          FROM ${this.schema}.sales sale
+          JOIN ${this.schema}.sale_lines line
+            ON line.business_id = sale.business_id AND line.branch_id = sale.branch_id AND line.sale_id = sale.id
+          WHERE sale.business_id = $1 AND sale.branch_id = $2
+            AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz
+        ),
+        sale_line_fractions AS (
+          SELECT sale_line_base.*,
+                 floor(sale_discount_exact)::bigint AS sale_discount_floor,
+                 sale_discount_exact - floor(sale_discount_exact) AS sale_discount_fraction,
+                 sale_discount_minor - sum(floor(sale_discount_exact)) OVER (
+                   PARTITION BY sale_business_id, sale_branch_id, sale_id
+                 ) AS sale_discount_remainder
+          FROM sale_line_base
+        ),
+        sale_line_context AS (
+          SELECT sale_line_fractions.*,
+                 sale_discount_floor + CASE WHEN row_number() OVER (
+                   PARTITION BY sale_business_id, sale_branch_id, sale_id
+                   ORDER BY sale_discount_fraction DESC, product_id
+                 ) <= sale_discount_remainder THEN 1 ELSE 0 END AS allocated_sale_discount
+          FROM sale_line_fractions
+        ),
+        category_sales AS (
+          SELECT COALESCE(line.category_name, product.category_name, 'Uncategorized') AS category_name,
+                 count(DISTINCT line.product_id)::text AS product_count,
+                 sum(line.quantity)::text AS quantity_sold,
+                 sum(line.total_minor + line.line_discount_minor)::text AS gross_sales,
+                 sum(line.line_discount_minor + line.allocated_sale_discount)::text AS sale_discounts
+          FROM sale_line_context line
+          JOIN ${this.schema}.products product
+            ON product.business_id = line.business_id AND product.id = line.product_id
+          WHERE ($5::text IS NULL OR product.name ILIKE '%' || $5 || '%'
+              OR COALESCE(product.sku, '') ILIKE '%' || $5 || '%')
+            AND ($6::text IS NULL OR COALESCE(line.category_name, product.category_name) = $6)
+          GROUP BY 1
+        ),
+        category_returns AS (
+          SELECT COALESCE(sale_line.category_name, product.category_name, 'Uncategorized') AS category_name,
+                 count(DISTINCT refund_line.product_id)::text AS product_count,
+                 sum(refund_line.quantity)::text AS quantity_returned,
+                 sum(refund_line.amount_minor)::text AS refunds
+          FROM ${this.schema}.sale_refunds refund
+          JOIN ${this.schema}.sale_refund_lines refund_line
+            ON refund_line.business_id = refund.business_id
+           AND refund_line.branch_id = refund.branch_id AND refund_line.refund_id = refund.id
+          JOIN ${this.schema}.sales sale
+            ON sale.business_id = refund.business_id
+           AND sale.branch_id = refund.branch_id AND sale.id = refund.sale_id
+          JOIN ${this.schema}.sale_lines sale_line
+            ON sale_line.business_id = sale.business_id AND sale_line.branch_id = sale.branch_id
+           AND sale_line.sale_id = sale.id AND sale_line.product_id = refund_line.product_id
+          JOIN ${this.schema}.products product
+            ON product.business_id = refund_line.business_id AND product.id = refund_line.product_id
+          WHERE refund.business_id = $1 AND refund.branch_id = $2
+            AND refund.created_at >= $3::timestamptz AND refund.created_at < $4::timestamptz
+            AND ($5::text IS NULL OR product.name ILIKE '%' || $5 || '%'
+              OR COALESCE(product.sku, '') ILIKE '%' || $5 || '%')
+            AND ($6::text IS NULL OR COALESCE(sale_line.category_name, product.category_name) = $6)
+          GROUP BY 1
+        )
+        SELECT COALESCE(category_sales.category_name, category_returns.category_name) AS category_name,
+               greatest(COALESCE(category_sales.product_count, '0')::integer,
+                        COALESCE(category_returns.product_count, '0')::integer)::text AS product_count,
+               COALESCE(category_sales.quantity_sold, '0') AS quantity_sold,
+               COALESCE(category_returns.quantity_returned, '0') AS quantity_returned,
+               COALESCE(category_sales.gross_sales, '0') AS gross_sales,
+               COALESCE(category_sales.sale_discounts, '0') AS discounts,
+               COALESCE(category_returns.refunds, '0') AS refunds
+        FROM category_sales
+        FULL JOIN category_returns USING (category_name)
+        ORDER BY category_name
+      `, [businessId, branchId, dateFrom, dateTo, search?.trim() || null, categoryName || null]);
+
+      const trendsResult = await client.query<{
+        period_start: Date | string;
+        transaction_count: string;
+        quantity_sold: string;
+        quantity_returned: string;
+        gross_sales: string;
+        discounts: string;
+        net_sales: string;
+        refunds: string;
+        cash_collected: string;
+        mpesa_collected: string;
+      }>(`
+        WITH sales_totals AS (
+          SELECT date_trunc($5, sale.created_at AT TIME ZONE 'Africa/Nairobi') AS bucket,
+                 count(*)::text AS transaction_count,
+                 sum(sale.total_minor + sale.discount_minor)::text AS gross_sales,
+                 sum(sale.discount_minor)::text AS discounts,
+                 sum(sale.total_minor)::text AS net_sales
+          FROM ${this.schema}.sales sale
+          WHERE sale.business_id = $1 AND sale.branch_id = $2
+            AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz
+          GROUP BY 1
+        ),
+        quantities_sold AS (
+          SELECT date_trunc($5, sale.created_at AT TIME ZONE 'Africa/Nairobi') AS bucket,
+                 sum(line.quantity)::text AS quantity_sold
+          FROM ${this.schema}.sales sale
+          JOIN ${this.schema}.sale_lines line
+            ON line.business_id = sale.business_id
+           AND line.branch_id = sale.branch_id AND line.sale_id = sale.id
+          WHERE sale.business_id = $1 AND sale.branch_id = $2
+            AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz
+          GROUP BY 1
+        ),
+        refund_totals AS (
+          SELECT date_trunc($5, refund.created_at AT TIME ZONE 'Africa/Nairobi') AS bucket,
+                 sum(refund.total_refund_minor)::text AS refunds,
+                 COALESCE(sum(line.quantity), 0)::text AS quantity_returned
+          FROM ${this.schema}.sale_refunds refund
+          LEFT JOIN ${this.schema}.sale_refund_lines line
+            ON line.business_id = refund.business_id
+           AND line.branch_id = refund.branch_id AND line.refund_id = refund.id
+          WHERE refund.business_id = $1 AND refund.branch_id = $2
+            AND refund.created_at >= $3::timestamptz AND refund.created_at < $4::timestamptz
+          GROUP BY 1
+        ),
+        payment_totals AS (
+          SELECT date_trunc($5, payment.created_at AT TIME ZONE 'Africa/Nairobi') AS bucket,
+                 COALESCE(sum(payment.allocation_minor) FILTER (
+                   WHERE payment.tender = 'cash' AND payment.status = 'confirmed'
+                 ), 0)::text AS cash_collected,
+                 COALESCE(sum(payment.allocation_minor) FILTER (
+                   WHERE payment.tender = 'mpesa' AND payment.status = 'confirmed'
+                 ), 0)::text AS mpesa_collected
+          FROM ${this.schema}.sale_payments payment
+          WHERE payment.business_id = $1 AND payment.branch_id = $2
+            AND payment.created_at >= $3::timestamptz AND payment.created_at < $4::timestamptz
+          GROUP BY 1
+        ),
+        payment_reversals AS (
+          SELECT date_trunc($5, reversal.created_at AT TIME ZONE 'Africa/Nairobi') AS bucket,
+                 COALESCE(sum(reversal.amount_minor) FILTER (
+                   WHERE payment.tender = 'cash'
+                 ), 0)::text AS cash_reversed,
+                 COALESCE(sum(reversal.amount_minor) FILTER (
+                   WHERE payment.tender = 'mpesa'
+                 ), 0)::text AS mpesa_reversed
+          FROM ${this.schema}.payment_reversals reversal
+          JOIN ${this.schema}.sale_payments payment
+            ON payment.business_id = reversal.business_id
+           AND payment.branch_id = reversal.branch_id AND payment.id = reversal.payment_id
+          WHERE reversal.business_id = $1 AND reversal.branch_id = $2
+            AND reversal.status = 'confirmed'
+            AND reversal.created_at >= $3::timestamptz AND reversal.created_at < $4::timestamptz
+          GROUP BY 1
+        ),
+        buckets AS (
+          SELECT bucket FROM sales_totals
+          UNION SELECT bucket FROM refund_totals
+          UNION SELECT bucket FROM payment_totals
+          UNION SELECT bucket FROM payment_reversals
+        )
+        SELECT buckets.bucket AT TIME ZONE 'Africa/Nairobi' AS period_start,
+               COALESCE(sales_totals.transaction_count, '0') AS transaction_count,
+               COALESCE(quantities_sold.quantity_sold, '0') AS quantity_sold,
+               COALESCE(refund_totals.quantity_returned, '0') AS quantity_returned,
+               COALESCE(sales_totals.gross_sales, '0') AS gross_sales,
+               COALESCE(sales_totals.discounts, '0') AS discounts,
+               COALESCE(sales_totals.net_sales, '0') AS net_sales,
+               COALESCE(refund_totals.refunds, '0') AS refunds,
+               (COALESCE(payment_totals.cash_collected, '0')::numeric
+                 - COALESCE(payment_reversals.cash_reversed, '0')::numeric)::text AS cash_collected,
+               (COALESCE(payment_totals.mpesa_collected, '0')::numeric
+                 - COALESCE(payment_reversals.mpesa_reversed, '0')::numeric)::text AS mpesa_collected
+        FROM buckets
+        LEFT JOIN sales_totals USING (bucket)
+        LEFT JOIN quantities_sold USING (bucket)
+        LEFT JOIN refund_totals USING (bucket)
+        LEFT JOIN payment_totals USING (bucket)
+        LEFT JOIN payment_reversals USING (bucket)
+        ORDER BY buckets.bucket
+      `, [businessId, branchId, dateFrom, dateTo, granularity]);
+
+      const periodQuery = async (periodFrom: string, periodTo: string) => {
+        const result = await client.query<{
+          gross_sales: string;
+          refunds: string;
+          transaction_count: string;
+        }>(`
+          SELECT COALESCE(sum(sale.total_minor), 0)::text AS gross_sales,
+                 COALESCE((SELECT sum(refund.total_refund_minor)
+                   FROM ${this.schema}.sale_refunds refund
+                   WHERE refund.business_id = $1 AND refund.branch_id = $2
+                     AND refund.created_at >= $3::timestamptz AND refund.created_at < $4::timestamptz
+                 ), 0)::text AS refunds,
+                 count(*)::text AS transaction_count
+          FROM ${this.schema}.sales sale
+          WHERE sale.business_id = $1 AND sale.branch_id = $2
+            AND sale.created_at >= $3::timestamptz AND sale.created_at < $4::timestamptz
+        `, [businessId, branchId, periodFrom, periodTo]);
+        const row = result.rows[0];
+        const gross = toMinor(row?.gross_sales ?? '0');
+        return {
+          netSalesMinor: gross - toMinor(row?.refunds ?? '0'),
+          transactionCount: Number(row?.transaction_count ?? '0')
+        };
+      };
+      const [current, previous] = await Promise.all([
+        periodQuery(dateFrom, dateTo),
+        periodQuery(previousStart, dateFrom)
+      ]);
+      const growthPercent = previous.netSalesMinor === 0
+        ? null
+        : Math.round(((current.netSalesMinor - previous.netSalesMinor) / Math.abs(previous.netSalesMinor)) * 10000) / 100;
+
+      const products: ProductPerformance[] = productResult.rows.map(row => {
+        const quantitySold = toAnalyticsQuantity(row.quantity_sold);
+        const quantityReturned = toAnalyticsQuantity(row.quantity_returned);
+        return {
+          productId: row.product_id,
+          name: row.name,
+          sku: row.sku,
+          categoryName: row.category_name,
+          quantitySold,
+          quantityReturned,
+          netQuantity: quantitySold - quantityReturned,
+          grossSalesMinor: toMinor(row.gross_sales),
+          discountsMinor: toMinor(row.discounts),
+          refundsMinor: toMinor(row.refunds),
+          netSalesMinor: toSignedMinor(row.net_sales),
+          averageSellingPriceMinor: row.average_price === null ? null : toMinor(row.average_price),
+          grossMarginMinor: row.gross_margin === null ? null : toSignedMinor(row.gross_margin),
+          performance: row.performance
+        };
+      });
+      return {
+        businessId,
+        branchId,
+        branchName,
+        dateFrom,
+        dateTo,
+        granularity,
+        comparison: {
+          currentNetSalesMinor: current.netSalesMinor,
+          previousNetSalesMinor: previous.netSalesMinor,
+          growthPercent,
+          currentTransactions: current.transactionCount,
+          previousTransactions: previous.transactionCount
+        },
+        branchPerformance: [],
+        products,
+        categories: categoriesResult.rows.map(row => ({
+          categoryName: row.category_name,
+          productCount: Number(row.product_count),
+          quantitySold: toAnalyticsQuantity(row.quantity_sold),
+          quantityReturned: toAnalyticsQuantity(row.quantity_returned),
+          discountsMinor: toMinor(row.discounts),
+          netSalesMinor: toSignedMinor(
+            toMinor(row.gross_sales) - toMinor(row.discounts) - toMinor(row.refunds)
+          )
+        })).sort((a, b) => b.netSalesMinor - a.netSalesMinor),
+        trends: trendsResult.rows.map(row => {
+          const grossSalesMinor = toMinor(row.gross_sales);
+          const refundsMinor = toMinor(row.refunds);
+          return {
+            periodStart: toIsoString(row.period_start),
+            transactionCount: Number(row.transaction_count),
+            quantitySold: toAnalyticsQuantity(row.quantity_sold),
+            quantityReturned: toAnalyticsQuantity(row.quantity_returned),
+            grossSalesMinor,
+            discountsMinor: toMinor(row.discounts),
+            refundsMinor,
+            netSalesMinor: toSignedMinor(toMinor(row.net_sales) - refundsMinor),
+            cashCollectedMinor: toSignedMinor(row.cash_collected),
+            mpesaCollectedMinor: toSignedMinor(row.mpesa_collected)
+          };
+        })
       };
     });
   }
@@ -2039,9 +2781,9 @@ export class PostgresSalesRepository implements SalesRepository {
     businessId: string,
     productId: string,
     lock = false
-  ): Promise<{ id: string; name: string; sku: string | null; priceMinor: number; currency: string } | null> {
+  ): Promise<{ id: string; name: string; sku: string | null; categoryName: string | null; priceMinor: number; currency: string } | null> {
     const result = await client.query<ProductSaleRow>(`
-      SELECT id, name, sku, price_minor, currency
+      SELECT id, name, sku, category_name, price_minor, currency
       FROM ${this.schema}.products
       WHERE business_id = $1 AND id = $2 AND active = true
       ${lock ? 'FOR UPDATE' : ''}
@@ -2052,6 +2794,7 @@ export class PostgresSalesRepository implements SalesRepository {
       id: row.id,
       name: row.name,
       sku: row.sku,
+      categoryName: row.category_name,
       priceMinor: toMinor(row.price_minor),
       currency: row.currency
     };

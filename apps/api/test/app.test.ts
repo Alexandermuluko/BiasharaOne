@@ -4,7 +4,7 @@ import { createApp } from '../src/app.js';
 import type { AuthenticatedUser, AuthService, LoginInput, RegistrationAccepted, SetupOwnerInput } from '../src/auth.js';
 import { ResourceConflictError, type ProductImageInput, type ProductImageRecord, type ProductRecord, type ProductRepository } from '../src/products.js';
 import type { PartyRecord, PartyRepository } from '../src/parties.js';
-import { PurchaseOrderStateError, type CreateStockTransferCommand, type CreateSupplierReturnCommand, type InventoryAdjustmentCommand, type InventoryAdjustmentResult, type InventoryRepository, type PurchaseOrder, type ReceiveGoodsCommand, type ReceiveGoodsResult, type ReceiveStockTransferCommand, type StockMovement, type StockTransferRecord, type StockTransferReceipt, type SupplierReturnRecord } from '../src/inventory.js';
+import { IdempotencyConflictError, PurchaseOrderStateError, type CreateStockTransferCommand, type CreateSupplierReturnCommand, type InventoryAdjustmentCommand, type InventoryAdjustmentResult, type InventoryRepository, type PurchaseOrder, type ReceiveGoodsCommand, type ReceiveGoodsResult, type ReceiveStockTransferCommand, type StockMovement, type StockTransferRecord, type StockTransferReceipt, type SupplierReturnRecord } from '../src/inventory.js';
 import { HeldSaleConflictError, HeldSaleNotFoundError, HeldSaleOwnershipError, InsufficientTenderError, RegisterAlreadyOpenError, RegisterShiftClosedError, RegisterShiftRequiredError, type CancelHeldSaleCommand, type CheckoutCommand, type CheckoutResult, type CloseShiftCommand, type HoldSaleCommand, type HeldSaleRecord, type OpenShiftCommand, type RefundSaleCommand, type RefundSaleResult, type RegisterShift, type SaleRefundRecord, type SaleRecord, type SalesRepository, type TaxPolicy, type TaxPolicyInput } from '../src/sales.js';
 import type { IdentityWorkflowService } from '../src/identity-workflows.js';
 
@@ -111,6 +111,7 @@ function makePartyRepository(): PartyRepository {
 
 function makeInventoryRepository(): InventoryRepository {
   const purchaseOrders: PurchaseOrder[] = [];
+  const purchaseOrderOperations = new Map<string, { fingerprint: string; orderId: string }>();
   const supplierReturns: SupplierReturnRecord[] = [];
   const stockTransfers: StockTransferRecord[] = [];
   return {
@@ -264,6 +265,21 @@ function makeInventoryRepository(): InventoryRepository {
       };
     },
     async createPurchaseOrder(command) {
+      const fingerprint = JSON.stringify({
+        supplierId: command.supplierId,
+        currency: command.currency,
+        expectedDeliveryDate: command.expectedDeliveryDate ?? null,
+        discountMinor: command.discountMinor ?? 0,
+        taxMinor: command.taxMinor ?? 0,
+        taxConfiguration: command.taxConfiguration ?? {},
+        lines: [...command.lines].sort((a, b) => a.productId.localeCompare(b.productId))
+      });
+      const operationKey = `${command.businessId}:${command.branchId}:${command.idempotencyKey}`;
+      const existingOperation = purchaseOrderOperations.get(operationKey);
+      if (existingOperation) {
+        if (existingOperation.fingerprint !== fingerprint) throw new IdempotencyConflictError();
+        return purchaseOrders.find(order => order.id === existingOperation.orderId)!;
+      }
       const now = new Date().toISOString();
       const order: PurchaseOrder = {
         id: 'purchase-order-1',
@@ -290,6 +306,7 @@ function makeInventoryRepository(): InventoryRepository {
         updatedAt: now
       };
       purchaseOrders.push(order);
+      purchaseOrderOperations.set(operationKey, { fingerprint, orderId: order.id });
       return order;
     },
     async approvePurchaseOrder(command) {
@@ -1244,6 +1261,7 @@ describe('BiasharaOne API foundation', () => {
       .set('Authorization', 'Bearer test-session')
       .send({
         supplierId: 'supplier-1',
+        idempotencyKey: 'purchase-order-create-001',
         lines: [{ productId: 'product-1', quantity: 3, unitCostMinor: 12500 }]
       })
       .expect(201);
@@ -1255,6 +1273,23 @@ describe('BiasharaOne API foundation', () => {
       totalCostMinor: 37500,
       lines: [{ quantity: 3, receivedQuantity: 0, unitCostMinor: 12500 }]
     });
+    const retried = await request(ownerApp).post('/api/v1/purchase-orders')
+      .set('Authorization', 'Bearer test-session')
+      .send({
+        supplierId: 'supplier-1',
+        idempotencyKey: 'purchase-order-create-001',
+        lines: [{ productId: 'product-1', quantity: 3, unitCostMinor: 12500 }]
+      })
+      .expect(201);
+    expect(retried.body.data.id).toBe(created.body.data.id);
+    await request(ownerApp).post('/api/v1/purchase-orders')
+      .set('Authorization', 'Bearer test-session')
+      .send({
+        supplierId: 'supplier-1',
+        idempotencyKey: 'purchase-order-create-001',
+        lines: [{ productId: 'product-1', quantity: 4, unitCostMinor: 12500 }]
+      })
+      .expect(409);
 
     const approved = await request(ownerApp).post(`/api/v1/purchase-orders/${created.body.data.id}/approve`)
       .set('Authorization', 'Bearer test-session')

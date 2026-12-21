@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import readXlsxFile from 'read-excel-file/browser';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
@@ -28,6 +28,9 @@ import PurchaseOrders from './PurchaseOrders.js';
 import SaleReturns from './SaleReturns.js';
 import StockTransfers from './StockTransfers.js';
 import IdentityManagement from './IdentityManagement.js';
+import Reports from './Reports.js';
+import InventoryControls from './InventoryControls.js';
+import { useWorkspaceDraft, WorkspaceDraftStatus } from './use-workspace-draft.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -35,6 +38,123 @@ type CatalogueImportRow = CatalogueImportSuggestion & {
   id: string;
   status: 'ready' | 'created' | 'error';
   error: string | undefined;
+};
+
+type AppWorkspaceDraft = {
+  product: {
+    editingProduct: Product | null;
+    name: string;
+    sku: string;
+    categoryName: string;
+    price: string;
+    removeCurrentProductImage: boolean;
+  };
+  importRows: CatalogueImportRow[];
+  stockAdjustment: {
+    productId: string;
+    quantity: string;
+    reason: string;
+    pending: { fingerprint: string; key: string } | null;
+  };
+  pos: {
+    cart: Array<{ productId: string; quantity: number }>;
+    search: string;
+    selectedCustomerId: string;
+    paymentMode: 'cash' | 'credit' | 'split';
+    cashTendered: string;
+    splitCashMinorInput: string;
+    splitMpesaMinorInput: string;
+    splitMpesaReference: string;
+    activeHoldId: string;
+    holdLabel: string;
+    pendingCheckout: { fingerprint: string; key: string } | null;
+    pendingHold: { fingerprint: string; key: string } | null;
+  };
+  receiving: {
+    supplierId: string;
+    purchaseOrderId: string;
+    documentNumber: string;
+    lines: Array<{ productId: string; quantity: string; unitCost: string }>;
+    pending: { fingerprint: string; key: string } | null;
+  };
+  party: {
+    kind: 'customer' | 'supplier';
+    name: string;
+    phone: string;
+    email: string;
+    address: string;
+    creditLimit: string;
+    active: boolean;
+    editingParty: LocalParty | null;
+  };
+  repayment: {
+    customer: LocalParty | null;
+    amount: string;
+    tender: 'cash' | 'bank';
+    reference: string;
+    pending: { fingerprint: string; key: string } | null;
+  };
+  tax: {
+    name: string;
+    rate: string;
+    priceIncludesTax: boolean;
+  };
+};
+
+const EMPTY_APP_WORKSPACE_DRAFT: AppWorkspaceDraft = {
+  product: {
+    editingProduct: null,
+    name: '',
+    sku: '',
+    categoryName: '',
+    price: '',
+    removeCurrentProductImage: false
+  },
+  importRows: [],
+  stockAdjustment: { productId: '', quantity: '', reason: '', pending: null },
+  pos: {
+    cart: [],
+    search: '',
+    selectedCustomerId: '',
+    paymentMode: 'cash',
+    cashTendered: '',
+    splitCashMinorInput: '',
+    splitMpesaMinorInput: '',
+    splitMpesaReference: '',
+    activeHoldId: '',
+    holdLabel: '',
+    pendingCheckout: null,
+    pendingHold: null
+  },
+  receiving: {
+    supplierId: '',
+    purchaseOrderId: '',
+    documentNumber: '',
+    lines: [{ productId: '', quantity: '1', unitCost: '' }],
+    pending: null
+  },
+  party: {
+    kind: 'customer',
+    name: '',
+    phone: '',
+    email: '',
+    address: '',
+    creditLimit: '0.00',
+    active: true,
+    editingParty: null
+  },
+  repayment: {
+    customer: null,
+    amount: '',
+    tender: 'cash',
+    reference: '',
+    pending: null
+  },
+  tax: {
+    name: 'Standard rate',
+    rate: '',
+    priceIncludesTax: false
+  }
 };
 
 type Product = LocalProduct;
@@ -176,6 +296,7 @@ export default function App() {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [name, setName] = useState('');
   const [sku, setSku] = useState('');
+  const [categoryName, setCategoryName] = useState('');
   const [price, setPrice] = useState('');
   const [productImageFile, setProductImageFile] = useState<File | null>(null);
   const [productImagePreview, setProductImagePreview] = useState('');
@@ -188,7 +309,7 @@ export default function App() {
   const [message, setMessage] = useState('Checking local services…');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
-  const [activeSection, setActiveSection] = useState<'overview' | 'pos' | 'inventory' | 'purchasing' | 'products' | 'parties' | 'settings'>('overview');
+  const [activeSection, setActiveSection] = useState<'overview' | 'pos' | 'inventory' | 'purchasing' | 'products' | 'parties' | 'reports' | 'settings'>('overview');
   const [inventoryBalances, setInventoryBalances] = useState<LocalInventoryBalance[]>([]);
   const [stockMovements, setStockMovements] = useState<LocalStockMovement[]>([]);
   const [receivingRecords, setReceivingRecords] = useState<LocalReceiving[]>([]);
@@ -209,8 +330,11 @@ export default function App() {
   const [cart, setCart] = useState<Array<{ productId: string; quantity: number }>>([]);
   const [posSearch, setPosSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
-  const [salePaymentMode, setSalePaymentMode] = useState<'cash' | 'credit'>('cash');
+  const [salePaymentMode, setSalePaymentMode] = useState<'cash' | 'credit' | 'split'>('cash');
   const [cashTendered, setCashTendered] = useState('');
+  const [splitCashMinorInput, setSplitCashMinorInput] = useState('');
+  const [splitMpesaMinorInput, setSplitMpesaMinorInput] = useState('');
+  const [splitMpesaReference, setSplitMpesaReference] = useState('');
   const [openingFloat, setOpeningFloat] = useState('');
   const [countedCash, setCountedCash] = useState('');
   const [pendingCheckout, setPendingCheckout] = useState<{ fingerprint: string; key: string } | null>(null);
@@ -249,6 +373,131 @@ export default function App() {
   const [pendingRepayment, setPendingRepayment] = useState<{ fingerprint: string; key: string } | null>(null);
   const [isSavingRepayment, setIsSavingRepayment] = useState(false);
   const [isPreparingPaymentPrompt, setIsPreparingPaymentPrompt] = useState(false);
+  const workspaceDraftKey = currentUser
+    ? `workspace:${currentUser.businessId}:${currentUser.id}:${currentUser.branchIds[0] ?? 'unassigned'}`
+    : 'workspace:anonymous';
+  const workflowDraftIdentity = currentUser
+    ? `${currentUser.businessId}:${currentUser.id}:${currentUser.branchIds[0] ?? 'unassigned'}`
+    : 'anonymous';
+  const workspaceDraft = useWorkspaceDraft<AppWorkspaceDraft>(
+    workspaceDraftKey,
+    EMPTY_APP_WORKSPACE_DRAFT,
+    Boolean(currentUser)
+  );
+  const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
+  const draftLoadKey = `${workspaceDraftKey}:${workspaceDraft.loadVersion}`;
+  useEffect(() => {
+    if (!currentUser || !workspaceDraft.ready || hydratedDraftKey === draftLoadKey) return;
+    const restored = workspaceDraft.value;
+    setEditingProduct(restored.product.editingProduct);
+    setName(restored.product.name);
+    setSku(restored.product.sku);
+    setCategoryName(restored.product.categoryName);
+    setPrice(restored.product.price);
+    setRemoveCurrentProductImage(restored.product.removeCurrentProductImage);
+    setImportRows(restored.importRows);
+    setAdjustmentProductId(restored.stockAdjustment.productId);
+    setAdjustmentQuantity(restored.stockAdjustment.quantity);
+    setAdjustmentReason(restored.stockAdjustment.reason);
+    setPendingAdjustment(restored.stockAdjustment.pending);
+    setCart(restored.pos.cart);
+    setPosSearch(restored.pos.search);
+    setSelectedCustomerId(restored.pos.selectedCustomerId);
+    setSalePaymentMode(restored.pos.paymentMode);
+    setCashTendered(restored.pos.cashTendered);
+    setSplitCashMinorInput(restored.pos.splitCashMinorInput);
+    setSplitMpesaMinorInput(restored.pos.splitMpesaMinorInput);
+    setSplitMpesaReference(restored.pos.splitMpesaReference);
+    setActiveHoldId(restored.pos.activeHoldId);
+    setHoldLabel(restored.pos.holdLabel);
+    setPendingCheckout(restored.pos.pendingCheckout);
+    setPendingHold(restored.pos.pendingHold);
+    setReceivingSupplierId(restored.receiving.supplierId);
+    setReceivingPurchaseOrderId(restored.receiving.purchaseOrderId);
+    setReceivingDocumentNumber(restored.receiving.documentNumber);
+    setReceivingLines(restored.receiving.lines);
+    setPendingReceiving(restored.receiving.pending);
+    setPartyKind(restored.party.kind);
+    setPartyName(restored.party.name);
+    setPartyPhone(restored.party.phone);
+    setPartyEmail(restored.party.email);
+    setPartyAddress(restored.party.address);
+    setPartyCreditLimit(restored.party.creditLimit);
+    setPartyActive(restored.party.active);
+    setEditingParty(restored.party.editingParty);
+    setRepaymentCustomer(restored.repayment.customer);
+    setRepaymentAmount(restored.repayment.amount);
+    setRepaymentTender(restored.repayment.tender);
+    setRepaymentReference(restored.repayment.reference);
+    setPendingRepayment(restored.repayment.pending);
+    setTaxName(restored.tax.name);
+    setTaxRate(restored.tax.rate);
+    setPriceIncludesTax(restored.tax.priceIncludesTax);
+    setHydratedDraftKey(draftLoadKey);
+  }, [currentUser, draftLoadKey, hydratedDraftKey, workspaceDraft.ready, workspaceDraft.value]);
+  useEffect(() => {
+    if (!currentUser || !workspaceDraft.ready || hydratedDraftKey !== draftLoadKey) return;
+    workspaceDraft.setValue(current => ({
+      ...current,
+      product: { editingProduct, name, sku, categoryName, price, removeCurrentProductImage },
+      importRows,
+      stockAdjustment: {
+        productId: adjustmentProductId,
+        quantity: adjustmentQuantity,
+        reason: adjustmentReason,
+        pending: pendingAdjustment
+      },
+      pos: {
+        cart,
+        search: posSearch,
+        selectedCustomerId,
+        paymentMode: salePaymentMode,
+        cashTendered,
+        splitCashMinorInput,
+        splitMpesaMinorInput,
+        splitMpesaReference,
+        activeHoldId,
+        holdLabel,
+        pendingCheckout,
+        pendingHold
+      },
+      receiving: {
+        supplierId: receivingSupplierId,
+        purchaseOrderId: receivingPurchaseOrderId,
+        documentNumber: receivingDocumentNumber,
+        lines: receivingLines,
+        pending: pendingReceiving
+      },
+      party: {
+        kind: partyKind,
+        name: partyName,
+        phone: partyPhone,
+        email: partyEmail,
+        address: partyAddress,
+        creditLimit: partyCreditLimit,
+        active: partyActive,
+        editingParty
+      },
+      repayment: {
+        customer: repaymentCustomer,
+        amount: repaymentAmount,
+        tender: repaymentTender,
+        reference: repaymentReference,
+        pending: pendingRepayment
+      },
+      tax: { name: taxName, rate: taxRate, priceIncludesTax }
+    }));
+  }, [
+    activeHoldId, adjustmentProductId, adjustmentQuantity, adjustmentReason, cart, cashTendered,
+    categoryName, currentUser, draftLoadKey, editingParty,
+    editingProduct, hydratedDraftKey, importRows, name, partyActive, partyAddress, partyCreditLimit,
+    partyEmail, partyKind, partyName, partyPhone, pendingCheckout, pendingHold, pendingReceiving,
+    pendingRepayment, pendingAdjustment, posSearch, price, priceIncludesTax, receivingDocumentNumber,
+    receivingLines, receivingPurchaseOrderId, receivingSupplierId, removeCurrentProductImage,
+    repaymentAmount, repaymentCustomer, repaymentReference, repaymentTender, salePaymentMode,
+    selectedCustomerId, sku, splitCashMinorInput, splitMpesaMinorInput, splitMpesaReference,
+    taxName, taxRate, workspaceDraft.ready, workspaceDraft.setValue
+  ]);
   useEffect(() => {
     if (!productImageFile) {
       setProductImagePreview('');
@@ -272,6 +521,7 @@ export default function App() {
   const canCompleteSales = canManageRegister;
   const canConfigureTax = currentUser?.role === 'owner';
   const canAdjustInventory = currentUser?.role === 'owner' || currentUser?.role === 'branch_manager';
+  const canApproveInventory = currentUser?.role === 'owner' || currentUser?.role === 'branch_manager';
   const canReceiveInventory = canAdjustInventory || currentUser?.role === 'inventory_officer';
   const canReadPurchasing = currentUser?.role !== 'cashier';
   const canManagePurchasing = currentUser?.role === 'owner' || currentUser?.role === 'branch_manager';
@@ -590,6 +840,9 @@ export default function App() {
       setCart([]);
       setSelectedCustomerId('');
       setCashTendered('');
+      setSplitCashMinorInput('');
+      setSplitMpesaMinorInput('');
+      setSplitMpesaReference('');
       setPendingHold(null);
       setPendingCheckout(null);
       setTaxName('Standard rate');
@@ -727,6 +980,7 @@ export default function App() {
     setEditingProduct(product);
     setName(product.name);
     setSku(product.sku ?? '');
+    setCategoryName(product.categoryName ?? '');
     setPrice((product.priceMinor / 100).toFixed(2));
     setProductImageFile(null);
     setRemoveCurrentProductImage(false);
@@ -737,6 +991,7 @@ export default function App() {
     setEditingProduct(null);
     setName('');
     setSku('');
+    setCategoryName('');
     setPrice('');
     setProductImageFile(null);
     setRemoveCurrentProductImage(false);
@@ -754,12 +1009,14 @@ export default function App() {
     try {
       const input = {
         name: name.trim(),
+        ...(categoryName.trim() ? { categoryName: categoryName.trim() } : {}),
         priceMinor,
         currency: 'KES'
       };
       const result = editingProduct
         ? await window.biasharaOne.updateProduct(editingProduct.id, {
             ...input,
+            categoryName: categoryName.trim() || null,
             sku: sku.trim() || null
           })
         : await window.biasharaOne.createProduct({
@@ -906,9 +1163,24 @@ export default function App() {
     const idempotencyKey = pendingRepayment?.fingerprint === fingerprint
       ? pendingRepayment.key
       : crypto.randomUUID();
-    setPendingRepayment({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingRepayment(pending);
     setIsSavingRepayment(true);
     try {
+      const saved = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        repayment: {
+          customer,
+          amount: repaymentAmount,
+          tender: repaymentTender,
+          reference: repaymentReference,
+          pending
+        }
+      });
+      if (!workspaceDraft.ready || !saved) {
+        setMessage('Repayment was not sent because its recovery record could not be saved. Retry saving before recording payment.');
+        return;
+      }
       const result = await window.biasharaOne.repayCustomerAccount({
         customerId: customer.id,
         amountMinor,
@@ -920,8 +1192,14 @@ export default function App() {
       setRepaymentAmount('');
       setRepaymentReference('');
       setPendingRepayment(null);
+      const clearedDraft = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        repayment: { ...workspaceDraft.value.repayment, customer: null, amount: '', reference: '', pending: null }
+      });
       await refresh(currentUser?.role);
-      setMessage(`Repayment recorded. Customer balance is now ${formatKes(result.data.balanceAfterMinor)}.`);
+      setMessage(clearedDraft
+        ? `Repayment recorded. Customer balance is now ${formatKes(result.data.balanceAfterMinor)}.`
+        : `Repayment recorded. Customer balance is now ${formatKes(result.data.balanceAfterMinor)}, but its saved draft could not be cleared.`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The customer repayment could not be recorded.');
     } finally {
@@ -972,9 +1250,23 @@ export default function App() {
     const idempotencyKey = pendingAdjustment?.fingerprint === fingerprint
       ? pendingAdjustment.key
       : crypto.randomUUID();
-    setPendingAdjustment({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingAdjustment(pending);
     setIsAdjustingStock(true);
     try {
+      const saved = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        stockAdjustment: {
+          productId: selectedAdjustmentProductId,
+          quantity: adjustmentQuantity,
+          reason: adjustmentReason,
+          pending
+        }
+      });
+      if (!workspaceDraft.ready || !saved) {
+        setMessage('Stock adjustment was not sent because its recovery record could not be saved.');
+        return;
+      }
       await window.biasharaOne.adjustInventory({
         productId: selectedAdjustmentProductId,
         quantityDelta,
@@ -984,8 +1276,19 @@ export default function App() {
       setAdjustmentQuantity('');
       setAdjustmentReason('');
       setPendingAdjustment(null);
+      const clearedDraft = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        stockAdjustment: {
+          productId: selectedAdjustmentProductId,
+          quantity: '',
+          reason: '',
+          pending: null
+        }
+      });
       await refresh(currentUser?.role);
-      setMessage('Stock adjustment recorded in the branch movement ledger.');
+      setMessage(clearedDraft
+        ? 'Stock adjustment recorded in the branch movement ledger.'
+        : 'Stock adjustment recorded, but its saved draft could not be cleared.');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The stock adjustment could not be saved.');
     } finally {
@@ -1041,16 +1344,43 @@ export default function App() {
     const idempotencyKey = pendingReceiving?.fingerprint === fingerprint
       ? pendingReceiving.key
       : crypto.randomUUID();
-    setPendingReceiving({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingReceiving(pending);
     setIsReceiving(true);
     try {
+      const saved = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        receiving: {
+          supplierId: selectedReceivingSupplierId,
+          purchaseOrderId: receivingPurchaseOrderId,
+          documentNumber: receivingDocumentNumber,
+          lines: receivingLines,
+          pending
+        }
+      });
+      if (!workspaceDraft.ready || !saved) {
+        setMessage('Receiving was not submitted because its recovery record could not be saved. Retry saving before receiving goods.');
+        return;
+      }
       await window.biasharaOne.receiveGoods({ ...submission, idempotencyKey });
       setReceivingDocumentNumber('');
       setReceivingPurchaseOrderId('');
       setReceivingLines([{ productId: inventoryBalances[0]?.productId ?? '', quantity: '1', unitCost: '' }]);
       setPendingReceiving(null);
+      const clearedDraft = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        receiving: {
+          supplierId: receivingSupplierId,
+          purchaseOrderId: '',
+          documentNumber: '',
+          lines: [{ productId: inventoryBalances[0]?.productId ?? '', quantity: '1', unitCost: '' }],
+          pending: null
+        }
+      });
       await refresh(currentUser?.role);
-      setMessage('Supplier delivery recorded and branch stock updated.');
+      setMessage(clearedDraft
+        ? 'Supplier delivery recorded and branch stock updated.'
+        : 'Supplier delivery recorded and branch stock updated, but its saved draft could not be cleared.');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The supplier delivery could not be recorded.');
     } finally {
@@ -1213,17 +1543,44 @@ export default function App() {
     const idempotencyKey = pendingHold?.fingerprint === fingerprint
       ? pendingHold.key
       : crypto.randomUUID();
-    setPendingHold({ fingerprint, key: idempotencyKey });
+    const pending = { fingerprint, key: idempotencyKey };
+    setPendingHold(pending);
     setIsHoldingSale(true);
     setMessage('');
     try {
+      const saved = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        pos: {
+          ...workspaceDraft.value.pos,
+          cart,
+          selectedCustomerId,
+          holdLabel,
+          pendingHold: pending
+        }
+      });
+      if (!workspaceDraft.ready || !saved) {
+        setMessage('The bill was not held because its recovery record could not be saved. Retry saving before holding the sale.');
+        return;
+      }
       await window.biasharaOne.holdSale({ ...submission, idempotencyKey });
       setCart([]);
       setSelectedCustomerId('');
       setHoldLabel('');
       setPendingHold(null);
+      const clearedDraft = await workspaceDraft.flush({
+        ...workspaceDraft.value,
+        pos: {
+          ...workspaceDraft.value.pos,
+          cart: [],
+          selectedCustomerId: '',
+          holdLabel: '',
+          pendingHold: null
+        }
+      });
       await refresh(currentUser?.role);
-      setMessage('Sale held. No stock or cash has been changed.');
+      setMessage(clearedDraft
+        ? 'Sale held. No stock or cash has been changed.'
+        : 'Sale held. No stock or cash has been changed, but its saved draft could not be cleared.');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The sale could not be held.');
     } finally {
@@ -1299,9 +1656,45 @@ export default function App() {
       setMessage(`This sale exceeds the customer’s available credit of ${formatKes(availableCustomerCreditMinor)}.`);
       return;
     }
-    let checkoutPayment: { payments: Array<{ tender: 'credit'; amountMinor: number }> } | { cashTenderedMinor: number };
+    let checkoutPayment:
+      | { payments: Array<{ tender: 'cash' | 'mpesa' | 'card' | 'bank' | 'credit'; amountMinor: number; cashTenderedMinor?: number; provider?: string; providerReference?: string; idempotencyKey?: string }> }
+      | { cashTenderedMinor: number };
     if (onAccount) {
       checkoutPayment = { payments: [{ tender: 'credit', amountMinor: salePreview.totalMinor }] };
+    } else if (salePaymentMode === 'split') {
+      const splitCash = parseKesToMinorUnits(splitCashMinorInput);
+      const splitMpesa = parseKesToMinorUnits(splitMpesaMinorInput);
+      if (splitCash === null || splitMpesa === null) {
+        setMessage('Enter valid cash and M-Pesa allocation amounts.');
+        return;
+      }
+      if (splitCash < 0 || splitMpesa < 0) {
+        setMessage('Payment allocations cannot be negative.');
+        return;
+      }
+      if (splitCash + splitMpesa !== salePreview.totalMinor) {
+        setMessage('Cash and M-Pesa allocations must equal the sale total.');
+        return;
+      }
+      if (splitMpesa > 0 && !splitMpesaReference.trim()) {
+        setMessage('Enter the M-Pesa receipt or pending transaction reference.');
+        return;
+      }
+      checkoutPayment = {
+        payments: [
+          ...(splitCash > 0 ? [{
+            tender: 'cash' as const,
+            amountMinor: splitCash,
+            cashTenderedMinor: splitCash
+          }] : []),
+          ...(splitMpesa > 0 ? [{
+            tender: 'mpesa' as const,
+            amountMinor: splitMpesa,
+            provider: 'mpesa',
+            providerReference: splitMpesaReference.trim()
+          }] : [])
+        ]
+      };
     } else {
       if (cashTenderedMinor === null) {
         setMessage('Enter a valid cash tender amount.');
@@ -1314,32 +1707,91 @@ export default function App() {
       checkoutPayment = { cashTenderedMinor };
     }
 
-    const submission = {
+    const submissionBase = {
       lines: cart,
       ...(activeHoldId ? { holdId: activeHoldId } : {}),
       ...(selectedCustomerId ? { customerId: selectedCustomerId } : {}),
       ...checkoutPayment
     };
-    const fingerprint = JSON.stringify(submission);
+    const fingerprint = JSON.stringify(submissionBase);
     const submissionKey = pendingCheckout?.fingerprint === fingerprint
       ? pendingCheckout.key
       : crypto.randomUUID();
-    setPendingCheckout({ fingerprint, key: submissionKey });
+    const pending = { fingerprint, key: submissionKey };
+    const submission = 'payments' in submissionBase
+      ? {
+          ...submissionBase,
+          payments: submissionBase.payments.map(payment => ({
+            ...payment,
+            idempotencyKey: `${payment.tender}:${submissionKey}`
+          }))
+        }
+      : submissionBase;
+    const checkoutDraft: AppWorkspaceDraft = {
+      ...workspaceDraft.value,
+      pos: {
+        ...workspaceDraft.value.pos,
+        cart,
+        search: posSearch,
+        selectedCustomerId,
+        paymentMode: salePaymentMode,
+        cashTendered,
+        splitCashMinorInput,
+        splitMpesaMinorInput,
+        splitMpesaReference,
+        activeHoldId,
+        holdLabel,
+        pendingCheckout: pending,
+        pendingHold
+      }
+    };
+    setPendingCheckout(pending);
     setIsCheckingOut(true);
     try {
+      if (!workspaceDraft.ready || !(await workspaceDraft.flush(checkoutDraft))) {
+        setMessage('Checkout was not sent because its recovery record could not be saved. Retry saving before checkout.');
+        return;
+      }
       const result = await window.biasharaOne.checkoutSale({ ...submission, submissionKey });
       setCompletedReceipt(result.data);
       setCart([]);
       setSelectedCustomerId('');
       setCashTendered('');
       setSalePaymentMode('cash');
+      setSplitCashMinorInput('');
+      setSplitMpesaMinorInput('');
+      setSplitMpesaReference('');
       setPendingCheckout(null);
+      setPendingHold(null);
       setActiveHoldId('');
       setHoldLabel('');
       await refresh(currentUser?.role);
-      setMessage(onAccount
+      const completedDraft: AppWorkspaceDraft = {
+        ...workspaceDraft.value,
+        pos: {
+          ...workspaceDraft.value.pos,
+          cart: [],
+          selectedCustomerId: '',
+          paymentMode: 'cash',
+          cashTendered: '',
+          splitCashMinorInput: '',
+          splitMpesaMinorInput: '',
+          splitMpesaReference: '',
+          activeHoldId: '',
+          holdLabel: '',
+          pendingCheckout: null,
+          pendingHold: null
+        }
+      };
+      const draftCleared = await workspaceDraft.flush(completedDraft);
+      const completionMessage = onAccount
         ? `On-account sale recorded for ${selectedCustomer?.name ?? 'the customer'}. Receipt is ready to print.`
-        : `Sale completed. Receipt is ready to print. Change due: ${formatKes(result.data.payment.changeMinor ?? 0)}.`);
+        : salePaymentMode === 'split'
+          ? 'Split-tender sale recorded. M-Pesa allocation remains pending until a verified callback confirms payment.'
+          : `Sale completed. Receipt is ready to print. Change due: ${formatKes(result.data.payment.changeMinor ?? 0)}.`;
+      setMessage(draftCleared
+        ? completionMessage
+        : `${completionMessage} The sale is confirmed, but its saved draft could not be cleared; retry saving before reusing this cart.`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The sale could not be completed.');
     } finally {
@@ -1394,6 +1846,7 @@ export default function App() {
     inventory: { label: 'INVENTORY', eyebrow: 'BRANCH OPERATIONS', title: 'Inventory', copy: 'Review branch stock and keep every change supported by a reason and a movement record.' },
     products: { label: 'PRODUCTS', eyebrow: 'PRODUCT CATALOGUE', title: 'Products', copy: 'Manage the items and prices used across your business.' },
     parties: { label: 'CUSTOMERS & SUPPLIERS', eyebrow: 'BUSINESS DIRECTORY', title: 'Customers & suppliers', copy: 'Keep customer and supplier records together in one focused workspace.' },
+    reports: { label: 'REPORTS', eyebrow: 'BUSINESS INSIGHTS', title: 'Reports', copy: 'Review sales, payments, refunds and customer balances for an approved date range.' },
     settings: { label: 'TAX SETTINGS', eyebrow: 'BUSINESS POLICY', title: 'Tax settings', copy: 'Optionally configure how tax is calculated on future sales.' },
     purchasing: { label: 'PURCHASING', eyebrow: 'SUPPLIER ORDERS', title: 'Purchase orders', copy: 'Prepare and approve branch orders, then track supplier deliveries against the quantities requested.' }
   }[activeSection];
@@ -1465,6 +1918,9 @@ export default function App() {
         <button type="button" aria-current={activeSection === 'parties' ? 'page' : undefined} className={activeSection === 'parties' ? 'nav-link active' : 'nav-link'} onClick={() => setActiveSection('parties')}>
           <Icon name="people" /><span>Customers & suppliers</span><span className="nav-count">{parties.length}</span>
         </button>
+        {canReadSales && <button type="button" aria-current={activeSection === 'reports' ? 'page' : undefined} className={activeSection === 'reports' ? 'nav-link active' : 'nav-link'} onClick={() => setActiveSection('reports')}>
+          <Icon name="receipt" /><span>Reports</span>
+        </button>}
         <button type="button" aria-current={activeSection === 'settings' ? 'page' : undefined} className={activeSection === 'settings' ? 'nav-link active' : 'nav-link'} onClick={() => setActiveSection('settings')}>
           <Icon name="settings" /><span>Tax settings</span>
         </button>
@@ -1486,6 +1942,13 @@ export default function App() {
       </header>
 
       <div className="page-content">
+        <WorkspaceDraftStatus
+          status={workspaceDraft.status}
+          lastSavedAt={workspaceDraft.lastSavedAt}
+          error={workspaceDraft.error}
+          onRetry={() => void workspaceDraft.retry()}
+          onReload={() => void workspaceDraft.reload()}
+        />
         {activeSection === 'overview' ? <>
         <section className="page-intro" id="overview">
           <div>
@@ -1698,12 +2161,13 @@ export default function App() {
                     disabled={isPreparingPaymentPrompt}
                   >{isPreparingPaymentPrompt ? 'Preparing reminder…' : 'Prompt customer to pay'}</button>}
                 </>}
-                {activeCustomers.length > 0 && <label className="pos-customer-select">Payment method
-                  <select value={salePaymentMode} onChange={event => setSalePaymentMode(event.target.value as 'cash' | 'credit')}>
+                <label className="pos-customer-select">Payment method
+                  <select value={salePaymentMode} onChange={event => setSalePaymentMode(event.target.value as 'cash' | 'credit' | 'split')}>
                     <option value="cash">Cash</option>
-                    <option value="credit" disabled={!selectedCustomerId}>Charge to customer account</option>
+                    <option value="split">Split cash + M-Pesa</option>
+                    {activeCustomers.length > 0 && <option value="credit" disabled={!selectedCustomerId}>Charge to customer account</option>}
                   </select>
-                </label>}
+                </label>
                 {activeHoldId
                   ? <div className="held-checkout-context"><span>Recalled held bill</span><strong>{holdLabel || activeHoldId.slice(0, 8).toUpperCase()}</strong></div>
                   : <label className="hold-label-field">Hold label <span className="optional-label">OPTIONAL</span>
@@ -1719,6 +2183,19 @@ export default function App() {
                     <input type="text" inputMode="decimal" value={cashTendered} onChange={event => setCashTendered(event.target.value)} placeholder="0.00" required />
                   </label>
                   <div className="change-row"><span>Change due</span><strong>{formatKes(Math.max(0, (parseKesToMinorUnits(cashTendered) ?? 0) - (salePreview?.totalMinor ?? 0)))}</strong></div>
+                </> : salePaymentMode === 'split' ? <>
+                  <label className="tender-field">Cash allocation <span className="currency-hint">KES</span>
+                    <input type="text" inputMode="decimal" value={splitCashMinorInput} onChange={event => setSplitCashMinorInput(event.target.value)} placeholder="0.00" required />
+                  </label>
+                  <label className="tender-field">M-Pesa allocation <span className="currency-hint">KES</span>
+                    <input type="text" inputMode="decimal" value={splitMpesaMinorInput} onChange={event => setSplitMpesaMinorInput(event.target.value)} placeholder="0.00" required />
+                  </label>
+                  <label className="tender-field">M-Pesa receipt/reference
+                    <input value={splitMpesaReference} onChange={event => setSplitMpesaReference(event.target.value)} placeholder="Required for M-Pesa allocation" maxLength={160} />
+                  </label>
+                  <div className="change-row"><span>Remaining allocation</span><strong>{formatKes(Math.max(0, (salePreview?.totalMinor ?? 0) -
+                    ((parseKesToMinorUnits(splitCashMinorInput) ?? 0) + (parseKesToMinorUnits(splitMpesaMinorInput) ?? 0))))}</strong></div>
+                  <small className="field-help">M-Pesa remains pending until a verified callback confirms collection.</small>
                 </> : <div className="pos-tax-note">
                   <span>Charge to customer account</span>
                   <small>{selectedCustomer
@@ -1734,12 +2211,19 @@ export default function App() {
                   (salePaymentMode === 'credit' && (
                     !selectedCustomer || (salePreview?.totalMinor ?? 0) > availableCustomerCreditMinor
                   )) ||
+                  (salePaymentMode === 'split' && (
+                    parseKesToMinorUnits(splitCashMinorInput) === null ||
+                    parseKesToMinorUnits(splitMpesaMinorInput) === null ||
+                    ((parseKesToMinorUnits(splitCashMinorInput) ?? 0) + (parseKesToMinorUnits(splitMpesaMinorInput) ?? 0)) !== (salePreview?.totalMinor ?? 0)
+                  )) ||
                   isCheckingOut
                 }>
-                  <Icon name={salePaymentMode === 'cash' ? 'cash' : 'receipt'} size={17} />{isCheckingOut
+                  <Icon name={salePaymentMode === 'split' ? 'cash' : salePaymentMode === 'cash' ? 'cash' : 'receipt'} size={17} />{isCheckingOut
                     ? 'Completing sale…'
                     : salePaymentMode === 'credit'
                       ? 'Complete on-account sale'
+                      : salePaymentMode === 'split'
+                        ? 'Complete split-tender sale'
                       : activeHoldId ? 'Complete held sale' : 'Complete cash sale'}
                 </button>
                 <button className="secondary-button hold-sale-button" type="button" onClick={() => void holdCurrentSale()} disabled={
@@ -1776,6 +2260,7 @@ export default function App() {
           </div>
 
           {canReadSales && <SaleReturns
+            draftKey={`rf:${workflowDraftIdentity}`}
             sales={sales}
             refunds={saleRefunds}
             apiOnline={apiOnline}
@@ -1821,6 +2306,9 @@ export default function App() {
         </section>}
 
         {activeSection === 'purchasing' && canReadPurchasing && <PurchaseOrders
+          draftKey={`po:${workflowDraftIdentity}`}
+          supplierReturnDraftKey={`sr:${workflowDraftIdentity}`}
+          supplierAccountsDraftKey={`sa:${workflowDraftIdentity}`}
           orders={purchaseOrders}
           receivings={receivingRecords}
           supplierReturns={supplierReturns}
@@ -1845,6 +2333,7 @@ export default function App() {
             {canManageCatalogue ? <form onSubmit={addProduct} className="product-form">
               <label>Product name<input value={name} onChange={event => setName(event.target.value)} placeholder="e.g. Maize flour 2kg" maxLength={160} required /></label>
               <label>SKU <span className="optional-label">OPTIONAL</span><input value={sku} onChange={event => setSku(event.target.value)} placeholder="e.g. FLOUR-002" maxLength={80} /></label>
+              <label>Category <span className="optional-label">OPTIONAL</span><input value={categoryName} onChange={event => setCategoryName(event.target.value)} placeholder="e.g. Groceries" maxLength={100} /></label>
               <label>Price <span className="currency-hint">KES</span><input value={price} onChange={event => setPrice(event.target.value)} placeholder="0.00" inputMode="decimal" aria-describedby="price-help" required /></label>
               <small id="price-help" className="field-help">Enter the price in shillings. For example, 250.00.</small>
               <label className="image-upload-label">Product image <span className="optional-label">OPTIONAL</span>
@@ -2027,6 +2516,8 @@ export default function App() {
           </article>
         </section>}
 
+        {activeSection === 'reports' && canReadSales && <Reports apiOnline={apiOnline} canRead={canReadSales} branchIds={currentUser?.branchIds ?? []} />}
+
         {activeSection === 'inventory' && <>
           <section className="workspace-grid inventory-grid">
             <article className="panel product-panel">
@@ -2092,6 +2583,14 @@ export default function App() {
               </div>}
             </article>
           </section>
+
+          <InventoryControls
+            draftKey={`ic:${workflowDraftIdentity}`}
+            balances={inventoryBalances}
+            apiOnline={apiOnline}
+            canAdjust={canAdjustInventory}
+            canApprove={canApproveInventory}
+          />
 
           <section className="workspace-grid inventory-grid">
             <article className="panel product-panel">

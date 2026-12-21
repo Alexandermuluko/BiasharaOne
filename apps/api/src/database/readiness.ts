@@ -148,7 +148,7 @@ export async function verifyPostgresRuntimeReadiness(
           ('products'), ('inventory_balances'), ('stock_movements'), ('purchase_orders'),
           ('parties'), ('supplier_payables'), ('supplier_returns'), ('stock_transfers'),
           ('sales'), ('sale_lines'), ('sale_payments'), ('sale_refunds'), ('register_shifts'),
-          ('held_sales'), ('audit_logs'), ('_biasharaone_schema_migrations')
+          ('held_sales'), ('workspace_drafts'), ('audit_logs'), ('_biasharaone_schema_migrations')
       ) AS required(name)
       LEFT JOIN pg_class table_class
         ON table_class.relkind = 'r'
@@ -166,7 +166,7 @@ export async function verifyPostgresRuntimeReadiness(
       database: identity.database,
       role: identity.role,
       migrationCount: files.length,
-      checkedTables: 58
+      checkedTables: 59
     };
   } finally {
     client.release();

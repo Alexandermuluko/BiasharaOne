@@ -9,6 +9,7 @@ interface ProductRow extends QueryResultRow {
   business_id: string;
   name: string;
   sku: string | null;
+  category_name: string | null;
   price_minor: string;
   currency: string;
   quantity_precision: number;
@@ -49,6 +50,7 @@ function toProductRecord(row: ProductRow): ProductRecord {
     businessId: row.business_id,
     name: row.name,
     ...(row.sku === null ? {} : { sku: row.sku }),
+    ...(row.category_name === null ? {} : { categoryName: row.category_name }),
     priceMinor,
     currency: row.currency,
     quantityPrecision: row.quantity_precision,
@@ -101,7 +103,7 @@ export class PostgresProductRepository implements ProductRepository {
     this.assertBusiness(businessId);
     return this.withTransaction(async client => {
         const result = await client.query<ProductRow>(`
-          SELECT id, business_id, name, sku, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
+          SELECT id, business_id, name, sku, category_name, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
           FROM ${this.schema}.products
           WHERE business_id = $1
           ORDER BY created_at DESC
@@ -115,7 +117,7 @@ export class PostgresProductRepository implements ProductRepository {
     this.assertBusiness(businessId);
     return this.withTransaction(async client => {
         const result = await client.query<ProductRow>(`
-          SELECT id, business_id, name, sku, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
+          SELECT id, business_id, name, sku, category_name, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
           FROM ${this.schema}.products
           WHERE business_id = $1 AND id = $2
         `, [this.user.businessId, productId]);
@@ -128,11 +130,11 @@ export class PostgresProductRepository implements ProductRepository {
     try {
       return await this.withTransaction(async client => {
           const result = await client.query<ProductRow>(`
-            INSERT INTO ${this.schema}.products (id, business_id, name, sku, price_minor, currency, quantity_precision, unit_of_measure)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id, business_id, name, sku, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
+            INSERT INTO ${this.schema}.products (id, business_id, name, sku, category_name, price_minor, currency, quantity_precision, unit_of_measure)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, business_id, name, sku, category_name, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
           `, [
-            randomUUID(), this.user.businessId, input.name, input.sku ?? null,
+            randomUUID(), this.user.businessId, input.name, input.sku ?? null, input.categoryName ?? null,
             input.priceMinor, input.currency, input.quantityPrecision ?? 0, input.unitOfMeasure ?? 'each'
           ]);
           const product = result.rows[0];
@@ -169,6 +171,7 @@ export class PostgresProductRepository implements ProductRepository {
           };
           if (input.name !== undefined) add('name', input.name);
           if (input.sku !== undefined) add('sku', input.sku);
+          if (input.categoryName !== undefined) add('category_name', input.categoryName);
           if (input.priceMinor !== undefined) add('price_minor', input.priceMinor);
           if (input.currency !== undefined) add('currency', input.currency);
           if (input.quantityPrecision !== undefined) add('quantity_precision', input.quantityPrecision);
@@ -177,7 +180,7 @@ export class PostgresProductRepository implements ProductRepository {
             UPDATE ${this.schema}.products
             SET ${assignments.join(', ')}
             WHERE business_id = $1 AND id = $2
-            RETURNING id, business_id, name, sku, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
+            RETURNING id, business_id, name, sku, category_name, price_minor, currency, quantity_precision, unit_of_measure, active, created_at, updated_at
           `, values);
           return result.rows[0] ? toProductRecord(result.rows[0]) : null;
       });
